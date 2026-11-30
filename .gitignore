@@ -6,3 +6,6 @@ config.sh
 .mantis-state/
 node_modules/
 *.bak-*
+
+# agent trace 原始事件（含 DSH 系统提示词、体积大）只在本地交付包里，不进仓库
+deliverables/*/trace/raw/

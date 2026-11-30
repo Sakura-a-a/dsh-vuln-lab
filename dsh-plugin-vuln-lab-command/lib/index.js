@@ -9,8 +9,14 @@
  *     原因：DSH 命令有 5 分钟硬超时（invocation.signal），而四阶段流水线需 8-10 分钟；
  *     绑在命令上会在 5 分钟被 abort，编排脚本被杀、已派出的子智能体变成孤儿继续烧 token。
  */
+import { execFile } from 'node:child_process';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { PIPELINES } from './pipeline.js';
+
+const execFileAsync = promisify(execFile);
 
 export const name = 'vuln-lab-command';
 export const inject = ['commands', 'workflowEngine', 'jobs', 'agents'];
@@ -18,6 +24,18 @@ export const inject = ['commands', 'workflowEngine', 'jobs', 'agents'];
 const CVE_RE = /^CVE-\d{4}-\d{4,}$/i;
 const PIPELINE_BUDGET_MS = 40 * 60 * 1000; // 整条流水线墙钟上限（v2 含两轮 docker build + 四象限）
 const USAGE = '用法: /vuln-lab CVE-YYYY-NNNNN [--v1]　—— v2（默认）：CVE-Factory 格式交付（Dockerfile+tests+solution+writeup）；--v1：旧版 flag 验证流程';
+
+// 流水线结束后把各阶段子智能体的会话导出成 <pkgDir>/trace/（agent trace）。确定性脚本、无模型调用；失败只记一行，不影响结果。
+async function exportTrace(cve, status) {
+  const home = process.env.VULNLAB_HOME || join(homedir(), 'vuln-lab');
+  const script = join(home, 'bin', 'export-trace.py');
+  try {
+    const { stdout } = await execFileAsync('python3', ['-I', script, cve, '--status', status], { timeout: 60_000, cwd: home });
+    return (stdout || '').trim();
+  } catch (e) {
+    return `agent trace 导出失败：${(e instanceof Error ? e.message : String(e)).split('\n')[0].slice(0, 200)}`;
+  }
+}
 
 function quadRow(q) {
   if (!q) return '（无数据）';
@@ -57,7 +75,7 @@ function summarize(result, cve) {
       `- 补丁：${p.method ?? '?'}${p.isFallback ? '（fallback：安装修复版本）' : ''}`,
       `- Critic：${result.critic?.verdict ?? '?'}`,
       pk.missing?.length ? `- ⚠ 缺失文件：${pk.missing.join(', ')}` : '- 交付包文件齐全',
-      '', `产物目录：${dir}`, '```', 'task.yaml / Dockerfile [docker-compose.yaml] / solution.sh', 'tests/{test_func.py, test_vuln.py, run-tests.sh} / logs/ / verdict.md / writeup.md', '```',
+      '', `产物目录：${dir}`, '```', 'task.yaml / Dockerfile [docker-compose.yaml] / solution.sh', 'tests/{test_func.py, test_vuln.py, run-tests.sh} / logs/ / trace/ / verdict.md / writeup.md', '```',
       '', '复现：`cd ' + dir + ' && docker compose up -d --build && docker cp tests/. <container>:/tests/ && docker exec <container> bash -c "cd /tests && bash run-tests.sh"`',
     ].join('\n');
   }
@@ -83,6 +101,7 @@ export function apply(ctx) {
       const useV1 = parts.includes('--v1');
       if (!CVE_RE.test(cve)) return { kind: 'error', text: USAGE };
       const pipe = useV1 ? PIPELINES.v1 : PIPELINES.v2;
+      const outDir = useV1 ? `.mantis-state/${cve}` : `~/vuln-lab/deliverables/${cve}`;
       try {
         const jobs = ctx.get('jobs');
         if (jobs === undefined) return { kind: 'error', text: '后台任务服务不可用（需要 @deepseek-ai/dsh-jobs）' };
@@ -111,6 +130,12 @@ export function apply(ctx) {
               done: run.result.then(async (result) => {
                 clearTimeout(budget);
                 try { await run.dispose(); } catch { /* ignore dispose failure */ }
+                // 子会话落盘后导出 agent trace（completed / failed 都导：失败时 trace 正是排查材料）
+                let traceNote = '';
+                if (result.stopReason !== 'cancelled') {
+                  const t = await exportTrace(cve, result.stopReason);
+                  if (t) traceNote = `- agent trace：${t}`;
+                }
                 if (result.stopReason === 'completed') {
                   return {
                     status: 'completed',
@@ -122,15 +147,16 @@ export function apply(ctx) {
                       '不要重新分析、不要调用任何工具、不要修改任何文件、不要启动新的复现或验证。用户若要进一步操作会另行说明。】',
                       '',
                       summarize(result.value, cve),
+                      traceNote,
                     ].join('\n'),
                   };
                 }
                 if (result.stopReason === 'cancelled') {
-                  if (timedOut) return { status: 'failed', detail: `【vuln-lab 流水线超时】超过 ${PIPELINE_BUDGET_MS / 60000} 分钟预算被取消。已完成阶段的产物在 .mantis-state/${cve}/，再执行一次 /vuln-lab ${cve} 会从断点续跑。请只把这句话转述给用户，不要自己做任何操作。` };
+                  if (timedOut) return { status: 'failed', detail: `【vuln-lab 流水线超时】超过 ${PIPELINE_BUDGET_MS / 60000} 分钟预算被取消。已完成阶段的产物在 ${outDir}/，再执行一次 /vuln-lab ${cve} 会从断点续跑。请只把这句话转述给用户，不要自己做任何操作。` };
                   return { status: 'killed' };
                 }
                 // WorkflowResult.error 是 string（不是 Error 对象）；stopReason 只有 completed/cancelled/error 三种
-                return { status: 'failed', detail: `【vuln-lab 流水线失败】${result.error || '引擎未提供错误信息（stopReason=' + result.stopReason + '）'}。阶段产物在 .mantis-state/${cve}/，再执行一次 /vuln-lab ${cve} 会从断点续跑。请只转述，不要自己做任何操作。` };
+                return { status: 'failed', detail: `【vuln-lab 流水线失败】${result.error || '引擎未提供错误信息（stopReason=' + result.stopReason + '）'}。阶段产物在 ${outDir}/，再执行一次 /vuln-lab ${cve} 会从断点续跑。${traceNote ? '\n' + traceNote : ''}请只转述，不要自己做任何操作。` };
               }),
             };
           },

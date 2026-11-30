@@ -16,7 +16,7 @@ recon 弹药库检查 ──► analyze 情报分析 ──► plan 环境规划
 ## 它解决什么
 
 - **独立于 CVE-GENIE**：自己定位版本、搭环境、写测试、写补丁，不依赖任何外部复现工具
-- **CVE-Factory 格式交付**：`task.yaml` / `Dockerfile` / `tests/{test_func,test_vuln,run-tests.sh}` / `solution.sh` / `writeup.md` / `logs/`
+- **CVE-Factory 格式交付**：`task.yaml` / `Dockerfile` / `tests/{test_func,test_vuln,run-tests.sh}` / `solution.sh` / `writeup.md` / `logs/` / `trace/`（agent trace）
 - **四象限差分验证（机器判定）**：漏洞版必须 `func PASS + vuln FAIL`，修复版必须 `func PASS + vuln PASS`——由服务器端 `quadrant.sh` 解析 `pytest -rA` 判定，不是 agent 自评
 - **盲构建**：Builder 看不到 tests/ 和 fix.patch，防止它为通过测试"定制"环境
 - **按需 Validator/Solver**：四象限不达标才唤醒 agent 修（各 ≤3 轮），不白烧 token
@@ -37,9 +37,22 @@ recon 弹药库检查 ──► analyze 情报分析 ──► plan 环境规划
      验收门 B ─ quadrant.sh ─────────────► 修复版 func 全 PASS + vuln 全 PASS？否 → Solver（≤3）
 ⑤ Critic     → verdict.md                   （对抗审查，REJECT 则带阶段反馈退出）
 ⑥ Packager   → writeup.md + 清单核对
+   收尾（host，无模型）→ bin/export-trace.py 把各阶段子智能体的完整会话导出到 trace/
 ```
 
 `--v1` 保留早期版本（调 CVE-GENIE 主链路 / 手工两段式 / flag 验证）作 fallback。
+
+交付包 `~/vuln-lab/deliverables/<CVE>/`：
+
+```
+task.yaml  Dockerfile [docker-compose.yaml]  solution.sh
+tests/{test_vuln.py, test_func.py, run-tests.sh, fix.patch}
+logs/      服务器上的 build / pytest -rA / solution 日志（四象限数字的出处）
+trace/     agent trace：README.md 索引 + NN-<阶段>.md 可读版 + raw/*.jsonl 原始事件
+verdict.md  writeup.md  public.md  for_generator.md  for_builder.md
+```
+
+`trace/` 由 `bin/export-trace.py <CVE>` 从 DSH 会话文件确定性导出（提示词、每次工具调用及结果、结构化返回），流水线结束后自动执行；也可单独重跑。
 
 ## 安装
 
