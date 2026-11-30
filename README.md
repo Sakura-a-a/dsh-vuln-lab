@@ -24,7 +24,7 @@ recon 弹药库检查 ──► analyze 情报分析 ──► plan 环境规划
 ## 安装
 
 ```bash
-git clone https://github.com/<you>/vuln-lab.git ~/vuln-lab
+git clone https://github.com/Sakura-a-a/dsh-vuln-lab.git ~/vuln-lab
 cp ~/vuln-lab/config.example.sh ~/vuln-lab/config.sh   # 填你的服务器 ssh 别名 / 容器 / 工作目录
 bash ~/vuln-lab/install.sh
 # 重启 DeepSeek Harness
