@@ -22,6 +22,16 @@ export const name = 'vuln-lab-command';
 export const inject = ['commands', 'workflowEngine', 'jobs', 'agents'];
 
 const CVE_RE = /^CVE-\d{4}-\d{4,}$/i;
+// 阶段看门狗：DSH 没有子智能体步数/时长上限，提示词里的"≤ N 次工具调用"约束不住模型
+// （实测 Builder 跑过 163 次、58 分钟不返回，Generator 跑过 423 次）。按 agent 标签给每个阶段设墙钟上限，
+// 超时就取消整条流水线——产物已落盘，再跑一次从断点由下一个角色接手（Builder 超时 → 续跑直接进 Validator）。
+const STAGE_BUDGET_MIN = { Analyzer: 15, Generator: 15, Builder: 20, Validator: 15, Solver: 15, Patcher: 15, Critic: 12, Packager: 10 };
+const HELPER_BUDGET_MIN = 5;   // 断点探测 / 续跑提取 / 收卷员 / 产物检查 / 产物复核
+function stageBudgetMin(label) {
+  if (/(（收卷）|产物检查|产物复核|（续跑）|^断点探测)/.test(label || '')) return HELPER_BUDGET_MIN;
+  const key = Object.keys(STAGE_BUDGET_MIN).find((k) => (label || '').startsWith(k));
+  return key ? STAGE_BUDGET_MIN[key] : HELPER_BUDGET_MIN;
+}
 const PIPELINE_BUDGET_MS = 60 * 60 * 1000; // 整条流水线墙钟上限（v2 含多轮 docker build + 四象限；重依赖项目单次 build 就要 3-5 分钟）
 const USAGE = '用法: /vuln-lab CVE-YYYY-NNNNN [--v1]　—— v2（默认）：CVE-Factory 格式交付（Dockerfile+tests+solution+writeup）；--v1：旧版 flag 验证流程';
 
@@ -127,10 +137,26 @@ export function apply(ctx) {
               timedOut = true;
               try { run.cancel(`流水线超过 ${PIPELINE_BUDGET_MS / 60000} 分钟预算，已取消`); } catch { /* already settled */ }
             }, PIPELINE_BUDGET_MS);
+            // 阶段看门狗：订阅本 run 的 agent 起止事件，单个阶段超过自己的上限就取消（见 STAGE_BUDGET_MIN）
+            let stageTimedOut = '';
+            const stageTimers = new Map();
+            const offStart = ctx.on('workflow/agent-start', (info, agent) => {
+              if (!run || info?.id !== run.id || !agent) return;
+              const min = stageBudgetMin(agent.label);
+              stageTimers.set(agent.seq, setTimeout(() => {
+                stageTimedOut = `${agent.label} 超过 ${min} 分钟上限`;
+                try { run.cancel(`${agent.label} 阶段超过 ${min} 分钟上限，已取消`); } catch { /* already settled */ }
+              }, min * 60_000));
+            });
+            const offEnd = ctx.on('workflow/agent-end', (info, agent) => {
+              if (!run || info?.id !== run.id || !agent) return;
+              const t = stageTimers.get(agent.seq); if (t) clearTimeout(t); stageTimers.delete(agent.seq);
+            });
+            const offWatchdog = () => { for (const t of stageTimers.values()) clearTimeout(t); stageTimers.clear(); offStart(); offEnd(); };
             return {
               cancel: (reason) => run.cancel(reason ?? 'vuln-lab job killed'),
               done: run.result.then(async (result) => {
-                clearTimeout(budget);
+                clearTimeout(budget); offWatchdog();
                 try { await run.dispose(); } catch { /* ignore dispose failure */ }
                 // 子会话落盘后导出 agent trace（completed / failed 都导：失败时 trace 正是排查材料）
                 let traceNote = '';
@@ -154,6 +180,7 @@ export function apply(ctx) {
                   };
                 }
                 if (result.stopReason === 'cancelled') {
+                  if (stageTimedOut) return { status: 'failed', detail: `【vuln-lab 阶段超时】${stageTimedOut}，已取消。该阶段已落盘的产物保留，再执行一次 /vuln-lab ${cve} 会从断点由下一个角色接手。请只把这句话转述给用户，不要自己做任何操作。${traceNote ? '\n' + traceNote : ''}` };
                   if (timedOut) return { status: 'failed', detail: `【vuln-lab 流水线超时】超过 ${PIPELINE_BUDGET_MS / 60000} 分钟预算被取消。已完成阶段的产物在 ${outDir}/，再执行一次 /vuln-lab ${cve} 会从断点续跑。请只把这句话转述给用户，不要自己做任何操作。` };
                   return { status: 'killed' };
                 }

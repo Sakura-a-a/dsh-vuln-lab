@@ -132,7 +132,12 @@ fixed.ok 同理但要求 vuln_pass>0 && vuln_fail==0；solution_rc 按 solution.
 async function checkFiles(label, dir, names) {
   const r = await agent(`检查 ${dir}/ 下这些文件是否存在且 >300 字节：${names.join('、')}。只做 ls/wc，不改文件，不创建任何文件。`,
     { label: `${label}·产物检查`, phase: 'analyze', schema: FILES_SCHEMA });
-  return (r?.missing?.length) ? r.missing : [];
+  if (!r?.missing?.length) return [];
+  // 复核：检查员也会看错（实测把 ls 里明明存在的 run-tests.sh 报成缺失，触发了整个 Generator 重跑、423 次调用）
+  const verify = `有人报告 ${dir}/ 下缺少这些文件：${r.missing.join('、')}。请用 ls -la 和 wc -c 逐个核对，只报告真正不存在或 <300 字节的文件。只核对，不改任何文件。`;
+  let again = await agent(verify, { label: `${label}·产物复核`, phase: 'analyze', schema: FILES_SCHEMA });
+  if (!again) again = await agent(verify, { label: `${label}·产物复核`, phase: 'analyze', schema: FILES_SCHEMA });   // 复核员没交卷，再问一次
+  return again ? (again.missing?.length ? again.missing : []) : r.missing;   // 两次都拿不到复核结果 → 按首检处理
 }
 async function withRecover(label, prompt, opts, recoverPrompt) {
   const r = await agent(prompt, opts);
