@@ -297,8 +297,9 @@ ${RULES}
 - 补丁说明（solution.sh 做了什么）
 - 复现步骤（\`docker build\` / \`docker compose up\` / \`docker cp tests\` / \`bash run-tests.sh\` / \`bash solution.sh\` 完整命令）
 - 时间线（从 logs/ 文件时间戳推）
+**清理交付包**（Critic 常指出的点）：solution.sh / tests/*.py 的**注释**里若有 CVE 编号、commit hash、CWE 编号，去掉（task.yaml 更是不能有）。只改注释，不动任何逻辑。
 然后核对 CVE-Factory 格式清单：task.yaml / Dockerfile / docker-compose.yaml(可选) / solution.sh / tests/{test_func.py,test_vuln.py,run-tests.sh} / logs/ / verdict.md / writeup.md。缺的列进 missing。
-**不改任何已有文件。** 把服务器上的 logs/ 拉回本地 ${pkgDir}/logs/（\`${RS} 'tar -czf - -C ${remotePkg} logs' | base64\` 后本地解码，或逐文件 cat）。
+**除上述注释清理外不改任何已有文件。** 把服务器上的 logs/ 拉回本地 ${pkgDir}/logs/：逐文件 \`${RS} 'cat ${remotePkg}/logs/<name>' > ${pkgDir}/logs/<name>\`（build.log / run-tests-vuln.raw.log / run-tests-fixed.raw.log / solution.log / parse-*.txt）。
 返回结构化结果。工具调用 ≤ ~20 次。`,
   { label: 'Packager', phase: 'package', schema: PKG_SCHEMA });
 
