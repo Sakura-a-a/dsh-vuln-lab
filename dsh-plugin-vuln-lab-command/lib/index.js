@@ -116,7 +116,8 @@ export function apply(ctx) {
             run = ctx.workflowEngine.start({
               script: pipe.script,
               meta: { ...pipe.meta, name: `vuln-lab-${cve.toLowerCase()}` },
-              args: pipe.args(cve),
+              // v2 产物目录用绝对路径：提示词里的 ~/… 让模型自己展开会算错（真实踩坑：Analyzer 把文档写到了 /Users/fantasy/Desktop/home/研究生相关/vuln-lab/…）
+              args: useV1 ? pipe.args(cve) : { ...pipe.args(cve), pkgDir: join(homedir(), 'vuln-lab', 'deliverables', cve) },
               parent: invocation.agent,
             });
             // 墙钟预算：DSH 没有子智能体步数上限，脚本沙箱也没有 timer，只能在 host 侧兜底。

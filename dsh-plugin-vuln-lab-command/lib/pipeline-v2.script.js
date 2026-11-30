@@ -89,6 +89,11 @@ const PROBE_SCHEMA = {
   properties: { public: { type: 'boolean' }, tests: { type: 'boolean' }, dockerfile: { type: 'boolean' }, solution: { type: 'boolean' }, verdict: { type: 'boolean' }, writeup: { type: 'boolean' } },
   required: ['public', 'tests', 'dockerfile', 'solution', 'verdict', 'writeup'], additionalProperties: false,
 };
+const FILES_SCHEMA = {
+  type: 'object',
+  properties: { present: { type: 'array', items: { type: 'string' } }, missing: { type: 'array', items: { type: 'string' } } },
+  required: ['present', 'missing'], additionalProperties: false,
+};
 
 // ---------- 约定 ----------
 const cve = args.cve;
@@ -99,7 +104,7 @@ const say = (m) => log(`[vuln-lab] ${m}`);
 
 const RULES = [
   '通用规则（违反会导致流水线卡死或产物无效）：',
-  `1. 本地工作目录：${pkgDir}/（所有产物写这里）。先 \`mkdir -p ${pkgDir}\`。`,
+  `1. 本地工作目录：${pkgDir}/（所有产物写这里，**原样使用这个路径，不要自己改写或展开**）。先 \`mkdir -p ${pkgDir}\`。`,
   `2. 服务器操作一律用 \`${RS} '命令'\`（持久会话，~100ms/次；服务器上 $VULNLAB_ROOT 已自动注入）。禁止手写 ssh、禁止自己写重试循环。`,
   `3. 把本地交付目录同步到服务器：\`${PUSH} ${pkgDir}\`（本地执行，目标默认就是服务器 $VULNLAB_ROOT/deliverables/${cve}/，不用传第二个参数）。输出必须是 \`VERIFIED\`；若 MISMATCH 就再推一次。`,
   `4. 四象限验证（服务器执行，返回一行 JSON，**原样**放进结果）：\`${RS} 'bash $VULNLAB_ROOT/bin/quadrant.sh $VULNLAB_ROOT/deliverables/${cve} [--vuln-only]'\`。它会在服务器 docker build 并跑测试，可能要几分钟；若超时用 \`-b\` 后台 + \`-W\` 等待。`,
@@ -123,6 +128,12 @@ vuln.ok = func_fail==0 && func_pass>0 && vuln_skip==0 && vuln_pass==0 && vuln_fa
 const READ_QUAD_BOTH = `${READ_QUAD_VULN}
 再读修复版：\`${RS} 'cat ${remotePkg}/logs/parse-fixed.txt; echo ---SOL; tail -15 ${remotePkg}/logs/solution.log'\`。
 fixed.ok 同理但要求 vuln_pass>0 && vuln_fail==0；solution_rc 按 solution.log 判断（无报错 = 0，否则 1）。`;
+// 产物检查：agent 说写完了不算，文件在才算（真实踩坑：Analyzer 把三份文档写到了错误目录，后续 Generator/Builder 没有交接文档，空转 40 分钟）
+async function checkFiles(label, dir, names) {
+  const r = await agent(`检查 ${dir}/ 下这些文件是否存在且 >300 字节：${names.join('、')}。只做 ls/wc，不改文件，不创建任何文件。`,
+    { label: `${label}·产物检查`, phase: 'analyze', schema: FILES_SCHEMA });
+  return (r?.missing?.length) ? r.missing : [];
+}
 async function withRecover(label, prompt, opts, recoverPrompt) {
   const r = await agent(prompt, opts);
   if (r) return r;
@@ -153,7 +164,9 @@ let analysis = null;
 if (has.public) {
   analysis = await agent(EXTRACT_ANALYSIS, { label: 'Analyzer（续跑）', phase: 'analyze', schema: ANALYSIS_SCHEMA });
 }
-for (let i = 0; i < 2 && !analysis; i++) {
+let analysisMissing = [];
+for (let i = 0; i < 2 && (!analysis || (analysisMissing = await checkFiles('Analyzer', pkgDir, ['public.md', 'for_generator.md', 'for_builder.md'])).length); i++) {
+  if (analysis && analysisMissing.length) { say(`Analyzer 产物缺失：${analysisMissing.join(', ')}，重跑`); analysis = null; }
   analysis = await withRecover('Analyzer',
     `你是 CVE 复现流水线的"情报分析员"（Analyzer）。目标：${cve}。
 ${RULES}
@@ -167,7 +180,7 @@ ${RULES}
 
 **for_builder.md**（给环境搭建员，**不含任何漏洞/修复信息**）：仓库 URL + 精确 checkout 的 tag/SHA；基础镜像建议（Debian 系，不用 Alpine）；系统依赖、语言运行时版本；构建/安装步骤；启动命令、监听端口（服务类）；需要 pytest requests。
 
-写完返回结构化结果。工具调用 ≤ ~25 次（硬上限）。`,
+三份文档必须写到 ${pkgDir}/（绝对路径，原样使用）。写完返回结构化结果。工具调用 ≤ ~25 次（硬上限）。`,
     { label: 'Analyzer', phase: 'analyze', schema: ANALYSIS_SCHEMA }, EXTRACT_ANALYSIS);
 }
 if (!analysis) throw new Error('Analyzer 阶段未返回有效结构');
@@ -179,7 +192,9 @@ let gen = null;
 if (has.tests) {
   gen = await agent(EXTRACT_GEN, { label: 'Generator（续跑）', phase: 'generate', schema: GEN_SCHEMA });
 }
-for (let i = 0; i < 2 && !gen; i++) {
+let genMissing = [];
+for (let i = 0; i < 2 && (!gen || (genMissing = await checkFiles('Generator', pkgDir, ['tests/test_vuln.py', 'tests/test_func.py', 'tests/run-tests.sh', 'tests/fix.patch', 'task.yaml'])).length); i++) {
+  if (gen && genMissing.length) { say(`Generator 产物缺失：${genMissing.join(', ')}，重跑`); gen = null; }
   gen = await withRecover('Generator',
     `你是 CVE 复现流水线的"测试生成员"（Generator）。目标：${cve}。
 ${RULES}
