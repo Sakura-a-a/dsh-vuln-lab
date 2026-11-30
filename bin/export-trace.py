@@ -27,6 +27,8 @@ PKG = os.path.expanduser(a.pkg_dir or f"~/vuln-lab/deliverables/{CVE}")
 SESS = os.path.expanduser(a.sessions or "~/.dsh/sessions/--Users-fantasy-Desktop-home-~7814~7A76~751F~76F8~5173-~6BD4~8D5B-datacon-agentic--")
 OUT = os.path.join(PKG, "trace")
 os.makedirs(os.path.join(OUT, "raw"), exist_ok=True)
+for old in glob.glob(f"{OUT}/[0-9][0-9]-*") + glob.glob(f"{OUT}/raw/[0-9][0-9]-*"):
+    os.remove(old)
 
 
 def dec(path):
@@ -73,19 +75,30 @@ for f in glob.glob(f"{SESS}/session-*/session.v4.jsonl.zstd"):
 if not cands:
     sys.exit(f"未找到 /vuln-lab {CVE} 的主会话（{SESS}）")
 cands.sort()
-_, mainf, mev, job = cands[-1]
-t0 = job.get("startedAt", 0)
-settled = next((e["data"] for e in reversed(mev) if e.get("type") == "job/settled" and (e.get("data") or {}).get("jobId") == job["jobId"]), None)
-report = next((c.get("text", "") for e in mev if e.get("type") == "user/message"
-               for c in (e.get("data") or {}).get("content", []) if isinstance(c, dict) and "background job" in c.get("text", "") and job["jobId"] in c.get("text", "")), "")
+# 一次 CVE 可能有多次运行（超时后续跑）：全部导出，按时间编号 R1/R2…
+runs = []   # (startedAt, 主会话文件, 事件, job, 结算状态, 汇报文本)
+for started, f, ev, job in cands:
+    settled = next((e["data"] for e in reversed(ev) if e.get("type") == "job/settled" and (e.get("data") or {}).get("jobId") == job["jobId"]), None)
+    report = next((c.get("text", "") for e in ev if e.get("type") == "user/message"
+                   for c in (e.get("data") or {}).get("content", []) if isinstance(c, dict) and "background job" in c.get("text", "") and job["jobId"] in c.get("text", "")), "")
+    runs.append((started, f, ev, job, settled, report))
+t_first = runs[0][0]
+job, mev = runs[-1][3], runs[-1][2]        # 最新一次运行（状态 / 汇报用它）
 
-# ---------- 2. 本次 job 派出的子智能体（会话可能被复用，按创建时间过滤） ----------
-kids = []
-for e in mev:
-    if e.get("type") != "subagent/catalog":
-        continue
-    d = e.get("data") or {}
-    if CVE.lower() in (d.get("label") or "").lower() and (d.get("childCreatedAt") or 0) >= t0 - 1000:
+# ---------- 2. 各次运行派出的子智能体（会话可能被复用，按创建时间过滤到这个 CVE 的首次运行之后）----------
+kids = []   # 每项多一个 run 字段：属于第几次运行
+seen = set()
+for ri, (started, f, ev, job, _, _) in enumerate(runs, 1):
+    for e in ev:
+        if e.get("type") != "subagent/catalog":
+            continue
+        d = dict(e.get("data") or {})
+        if CVE.lower() not in (d.get("label") or "").lower() or (d.get("childCreatedAt") or 0) < started - 1000:
+            continue
+        if d.get("childId") in seen:
+            continue
+        seen.add(d.get("childId"))
+        d["run"] = ri
         kids.append(d)
 kids.sort(key=lambda d: d.get("childCreatedAt") or 0)
 
@@ -122,8 +135,9 @@ for i, k in enumerate(kids, 1):
     cid = k.get("childId")
     f = os.path.join(SESS, cid, "session.v4.jsonl.zstd") if cid else None
     ev = dec(f) if f and os.path.exists(f) else []
+    ri = f"R{k.get('run', '?')}"
     if not ev:
-        rows.append((i, k.get("name", f"child{i}"), None, "会话文件缺失", "", "", 0))
+        rows.append((i, ri, k.get("name", f"child{i}"), None, "会话文件缺失", "", "", 0))
         continue
     # 只认 source.kind == "user" 的消息；runtime-context / skill-catalog / time-context 等是 DSH 注入的上下文
     def user_texts(e):
@@ -137,7 +151,12 @@ for i, k in enumerate(kids, 1):
     times = [e.get("time") for e in ev if e.get("time")]
     start, end = (min(times), max(times)) if times else (None, None)
     end_ev = next((e for e in reversed(ev) if e.get("type") == "turn/end"), None)
-    status = json.dumps((end_ev.get("data") or {}).get("reason"), ensure_ascii=False) if end_ev else "（未结束）"
+    reason = (end_ev.get("data") or {}).get("reason") if end_ev else None
+    if isinstance(reason, dict) and reason.get("error"):
+        # 出错时 reason 里带整段参数，只留错误码和首行
+        err = reason["error"]
+        reason = {"kind": reason.get("kind"), "code": err.get("code") if isinstance(err, dict) else None, "message": str(err.get("message") if isinstance(err, dict) else err).split("\n")[0][:80]}
+    status = json.dumps(reason, ensure_ascii=False)[:160] if reason is not None else "（未结束）"
 
     results = {}   # callId → 结果文本
     for e in ev:
@@ -184,7 +203,7 @@ for i, k in enumerate(kids, 1):
                 break
 
     fname = f"{i:02d}-{stage}"
-    md = [f"# {i:02d} · {stage}", "",
+    md = [f"# {i:02d} · {stage}（{ri}）", "",
           f"- 子智能体：`{k.get('name', '')}`（会话 `{cid}`）  · 模型：{model or '?'}",
           f"- 时间：{hm(start)} → {hm(end)}（{dur(end - start) if start and end else '?'}）  · 工具调用：{calls}  · 结束：{status}", "",
           "## 任务提示词", "", "```text", clip(first_user, 6000), "```", ""]
@@ -197,18 +216,24 @@ for i, k in enumerate(kids, 1):
         fh.write("\n".join(md) + "\n")
     with open(os.path.join(OUT, "raw", f"{fname}.jsonl"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(json.dumps(e, ensure_ascii=False) for e in ev) + "\n")
-    rows.append((i, stage, hm(start), status, dur(end - start) if start and end else "?", hm(end), calls))
+    rows.append((i, ri, stage, hm(start), status, dur(end - start) if start and end else "?", hm(end), calls))
 
 # ---------- 4. 索引 ----------
+latest_status = a.status or (runs[-1][4] or {}).get("status") or "（未结算）"
+latest_report = runs[-1][5]
 readme = [f"# agent trace —— {CVE}", "",
-          f"- 后台任务：`{job.get('jobId')}`（{hm(t0)} 启动）· 子智能体 {len(rows)} 个",
-          f"- 状态：{a.status or (settled or {}).get('status') or '（未结算）'} {(settled or {}).get('detail') or ''}".rstrip(),
-          "- 可读版：`NN-<阶段>.md`；完整事件：`raw/NN-<阶段>.jsonl`（未截断）", "",
-          "| # | 阶段 | 开始 | 耗时 | 工具调用 | 结束 |", "|---|---|---|---|---|---|"]
-for i, st, s, status, d, e, c in rows:
-    readme.append(f"| {i:02d} | {st} | {s} | {d} | {c} | {status} |")
-if report:
-    readme += ["", "## 编排器汇报", "", re.sub(r"^background job [^\n]*\n", "", report).strip(), ""]
+          "- 运行记录（超时 / 失败后再执行一次命令会断点续跑，每次运行记为一轮 R#）：", "",
+          "| 轮 | 后台任务 | 启动 | 状态 |", "|---|---|---|---|"]
+for ri, (started, _, _, job, settled, _) in enumerate(runs, 1):
+    st = settled or {}
+    readme.append(f"| R{ri} | `{job.get('jobId')}` | {hm(started)} | {st.get('status') or '（未结算）'} {(st.get('detail') or '').strip()[:80]} |")
+readme += ["", f"- 子智能体共 {len(rows)} 个（下表的 R# 列标明属于哪一轮）",
+           "- 可读版：`NN-<阶段>.md`；完整事件：`raw/NN-<阶段>.jsonl`（未截断）", "",
+           "| # | 轮 | 阶段 | 开始 | 耗时 | 工具调用 | 结束 |", "|---|---|---|---|---|---|---|"]
+for i, ri, st, s, status, d, e, c in rows:
+    readme.append(f"| {i:02d} | {ri} | {st} | {s} | {d} | {c} | {status} |")
+if latest_report:
+    readme += ["", f"## 编排器汇报（{runs[-1][3].get('jobId')}）", "", re.sub(r"^background job [^\n]*\n", "", latest_report).strip(), ""]
 with open(os.path.join(OUT, "README.md"), "w", encoding="utf-8") as fh:
     fh.write("\n".join(readme) + "\n")
-print(f"trace → {OUT}（{len(rows)} 个子智能体，{sum(r[6] for r in rows)} 次工具调用）")
+print(f"trace → {OUT}（{len(runs)} 轮运行，{len(rows)} 个子智能体，{sum(r[7] for r in rows)} 次工具调用）")
