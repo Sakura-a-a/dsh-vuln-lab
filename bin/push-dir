@@ -31,11 +31,19 @@ trap 'rm -f "$TGZ" "$SH"' EXIT
 # 不带 macOS 的 xattr/元数据（否则服务器上的 GNU tar 会刷一屏 "Ignoring unknown extended header keyword"）
 COPYFILE_DISABLE=1 tar -C "$(dirname "$SRC")" --no-xattrs --no-mac-metadata --exclude="$NAME/trace" -czf "$TGZ" "$NAME" || { echo "[push-dir] 本地打包失败" >&2; exit 1; }
 B64="$(base64 < "$TGZ" | tr -d '\n')"
+# 远端镜像删除：本地已删的文件（除服务器自己生成的 logs/）在远端也删掉，否则 tar 覆盖式解包会留下旧文件
+LOCAL_PATHS="$(cd "$SRC" && find . -type f -not -path './trace/*' | sed 's#^\./##' | sort)"
 cat > "$SH" <<SCRIPT
 mkdir -p '$DST' || exit 1
 # no-timestamp：本机与服务器时钟差几秒，GNU tar 会刷 "time stamp ... in the future"
 if echo '$B64' | base64 -d | tar --warning=no-unknown-keyword --warning=no-timestamp -C '$DST_PARENT' -xzf -; then
   find '$DST' -name '._*' -delete 2>/dev/null      # 清掉早期推送残留的 macOS AppleDouble 文件
+  cd '$DST' && find . -type f -not -path './logs/*' | sed 's#^\./##' | while read -r f; do
+    grep -qxF "\$f" <<'LIST' || rm -f -- "\$f"
+$LOCAL_PATHS
+LIST
+  done
+  find '$DST' -type d -empty -not -path '$DST' -delete 2>/dev/null
   echo "PUSHED:\$(find '$DST' -type f | wc -l) files → $DST"
 else
   echo "[push-dir] 服务器端解包失败（${NAME}）" >&2; exit 1
