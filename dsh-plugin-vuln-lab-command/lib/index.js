@@ -75,7 +75,7 @@ function summarize(result, cve) {
       `- 测试：${t.vulnTests ?? '?'} 个漏洞测试 + ${t.funcTests ?? '?'} 个功能测试`,
       `- 补丁：${p.method ?? '?'}${p.isFallback ? '（fallback：安装修复版本）' : ''}`,
       `- Critic：${result.critic?.verdict ?? '?'}`,
-      pk.missing?.length ? `- ⚠ 缺失文件：${pk.missing.join(', ')}` : '- 交付包文件齐全',
+      pk.missing?.filter((f) => f !== 'docker-compose.yaml').length ? `- ⚠ 缺失文件：${pk.missing.filter((f) => f !== 'docker-compose.yaml').join(', ')}` : '- 交付包文件齐全（单服务项目不需要 docker-compose.yaml）',
       '', `产物目录：${dir}`, '```', 'task.yaml / Dockerfile [docker-compose.yaml] / solution.sh', 'tests/{test_func.py, test_vuln.py, run-tests.sh} / logs/ / trace/ / verdict.md / writeup.md', '```',
       '', '复现：`cd ' + dir + ' && docker compose up -d --build && docker cp tests/. <container>:/tests/ && docker exec <container> bash -c "cd /tests && bash run-tests.sh"`',
     ].join('\n');
