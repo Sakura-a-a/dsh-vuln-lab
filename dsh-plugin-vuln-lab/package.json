@@ -1,0 +1,30 @@
+{
+  "name": "vuln-lab-toggle",
+  "version": "0.4.0",
+  "description": "漏洞复现扩展：可视化开关 + /vuln-lab 四阶段复现流水线（代码编排，不靠模型自觉）",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": [
+        "./cordis.patch.yml"
+      ]
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=18",
+    "dsh": "^0.2.1-rc.5 || ^0.2.2-rc.2"
+  }
+}

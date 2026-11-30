@@ -1,0 +1,7 @@
+# vuln-lab-toggle bundle layer（两个 patch 文件按顺序应用）：
+# 1) cordis.patch.yml（本文件）：宿主层——skill provider + 设置页面板 + 配置路由
+# 2) preset.patch.yml：声明「漏洞复现模式」agent 预设 = 标准模式 + /vuln-lab 命令
+#    （命令必须挂进预设才会话可见；DSH 把 commands 下放到预设层）
+- insert:
+    - id: vuln-lab-toggle
+      name: vuln-lab-toggle

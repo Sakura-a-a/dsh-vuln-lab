@@ -1,0 +1,106 @@
+#!/bin/bash
+# rs —— 远程执行助手：把命令送到你的服务器（或服务器上的容器）执行。
+#
+# 用法：
+#   rs '命令'                   # 在目标环境执行（默认进容器，见 config.sh）
+#   rs -h '命令'                # 在宿主机执行
+#   rs -f 本地脚本.sh            # 把本地脚本送到目标环境执行（自动 base64，免引号地狱）
+#   rs -b '命令'                # 后台执行：命令以 setsid nohup 分离，立即返回 BG_ID
+#   rs -L <BG_ID>               # 查看后台任务日志（tail -40）
+#   rs -W <BG_ID>               # 等待后台任务完成（10s 轮询到 EXIT=）
+#
+# 配置：~/vuln-lab/config.sh（从 config.example.sh 复制）。三个变量：
+#   VULNLAB_SSH_HOST   服务器 ssh 别名（必填）
+#   VULNLAB_CONTAINER  服务器上再进哪个容器执行（留空 = 直接在宿主机跑）
+#   VULNLAB_ROOT       服务器上的工作根目录（只是导出给命令用，rs 本身不依赖）
+#
+# 原理：
+#   - ssh 走 ControlMaster（install.sh 会给你的 Host 加 8h 复用），第一次建连后每次 ~100ms
+#   - 命令用 base64 单行传输，远端解码执行 —— 彻底避开两层 ssh 的引号嵌套
+#   - 断连自动重试（最多 6 次，退避 10s→60s），master 掉了自动重建
+
+set -u
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG="${VULNLAB_CONFIG:-$HERE/../config.sh}"
+[ -f "$CONFIG" ] || { echo "[rs] 找不到配置 $CONFIG —— 先 cp config.example.sh config.sh 并按你的服务器修改" >&2; exit 2; }
+# shellcheck source=/dev/null
+. "$CONFIG"
+: "${VULNLAB_SSH_HOST:?config.sh 里必须设置 VULNLAB_SSH_HOST}"
+CONTAINER="${VULNLAB_CONTAINER:-}"
+HOST_ALIAS="$VULNLAB_SSH_HOST"
+export VULNLAB_ROOT="${VULNLAB_ROOT:-}"
+
+TARGET="container"   # container | host
+MODE="run"           # run | bg | file | log | wait
+SCRIPT_FILE=""; LOG_ID=""
+
+while getopts "hf:bL:W:" opt; do
+  case "$opt" in
+    h) TARGET="host" ;;
+    f) MODE="file"; SCRIPT_FILE="$OPTARG" ;;
+    b) MODE="bg" ;;
+    L) MODE="log"; LOG_ID="$OPTARG" ;;
+    W) MODE="wait"; LOG_ID="$OPTARG" ;;
+    *) sed -n '2,16p' "${BASH_SOURCE[0]}"; exit 1 ;;
+  esac
+done
+shift $((OPTIND - 1))
+
+_ensure_master() {
+  if ! ssh -O check "$HOST_ALIAS" 2>&1 | grep -q "Master running"; then
+    ssh -o ConnectTimeout=20 -o ControlMaster=auto -o ControlPersist=8h -fN "$HOST_ALIAS" 2>/dev/null || true
+    sleep 1
+  fi
+}
+
+# 远端执行核心：base64 传输，带重试。$1 = 远端要执行的脚本内容（base64）
+_remote() {
+  local payload_b64="$1" attempts=6 delay=10
+  for ((i = 1; i <= attempts; i++)); do
+    _ensure_master
+    if [ "$TARGET" = "container" ] && [ -n "$CONTAINER" ]; then
+      # 两层：宿主机解码 → 通过 ssh 送进容器执行
+      if ssh -o ConnectTimeout=20 "$HOST_ALIAS" "echo $payload_b64 | base64 -d > /tmp/rs-payload.\$\$ && ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=no $CONTAINER 'bash -s' < /tmp/rs-payload.\$\$; rc=\$?; rm -f /tmp/rs-payload.\$\$; exit \$rc" 2>/dev/null; then
+        return 0
+      fi
+    else
+      if ssh -o ConnectTimeout=20 "$HOST_ALIAS" "echo $payload_b64 | base64 -d | bash" 2>/dev/null; then
+        return 0
+      fi
+    fi
+    [ $i -lt $attempts ] && { echo "[rs] 连接失败，第 $i 次重试（${delay}s 后）..." >&2; ssh -O exit "$HOST_ALIAS" 2>/dev/null; sleep $delay; delay=$((delay * 2 > 60 ? 60 : delay * 2)); }
+  done
+  echo "[rs] 放弃：$attempts 次重试均失败" >&2
+  return 1
+}
+
+_b64() { base64 | tr -d '\n'; }
+
+case "$MODE" in
+  run)
+    [ $# -eq 0 ] && { sed -n '2,16p' "${BASH_SOURCE[0]}"; exit 1; }
+    _remote "$(printf '%s' "$1" | _b64)"
+    ;;
+  file)
+    [ -f "$SCRIPT_FILE" ] || { echo "[rs] 脚本不存在: $SCRIPT_FILE" >&2; exit 1; }
+    _remote "$(_b64 < "$SCRIPT_FILE")"
+    ;;
+  bg)
+    [ $# -eq 0 ] && { sed -n '2,16p' "${BASH_SOURCE[0]}"; exit 1; }
+    LOG_ID="rs-$(date +%s)-$$"
+    REMOTE_SCRIPT="echo \$\$ > /tmp/$LOG_ID.pid; echo STARTED > /tmp/$LOG_ID.log; { $1; } >> /tmp/$LOG_ID.log 2>&1; echo EXIT=\$? >> /tmp/$LOG_ID.log"
+    REMOTE_B64="$(printf '%s' "$REMOTE_SCRIPT" | _b64)"
+    _remote "$(printf '%s' "echo $REMOTE_B64 | base64 -d > /tmp/$LOG_ID.sh; setsid nohup bash /tmp/$LOG_ID.sh > /dev/null 2>&1 < /dev/null & sleep 0.5; echo BG_ID=$LOG_ID" | _b64)"
+    ;;
+  log)
+    _remote "$(printf '%s' "tail -40 /tmp/$LOG_ID.log 2>/dev/null || echo '日志不存在'" | _b64)"
+    ;;
+  wait)
+    for ((i = 0; i < 360; i++)); do
+      out=$(_remote "$(printf '%s' "grep -q '^EXIT=' /tmp/$LOG_ID.log 2>/dev/null && echo DONE || echo RUNNING" | _b64)")
+      [ "$out" = "DONE" ] && break
+      sleep 10
+    done
+    _remote "$(printf '%s' "tail -60 /tmp/$LOG_ID.log" | _b64)"
+    ;;
+esac

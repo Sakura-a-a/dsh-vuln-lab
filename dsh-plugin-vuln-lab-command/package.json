@@ -1,0 +1,23 @@
+{
+  "name": "vuln-lab-command",
+  "version": "0.1.0",
+  "description": "/vuln-lab <CVE> 四阶段复现流水线命令（代码编排；与 tool-workflow 同级挂进预设，共用 workflowEngine）",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1"
+  },
+  "engines": {
+    "node": ">=18",
+    "dsh": "^0.2.1-rc.5 || ^0.2.2-rc.2"
+  },
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./preset.patch.yml"
+    }
+  }
+}
