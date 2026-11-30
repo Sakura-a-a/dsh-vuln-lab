@@ -31,20 +31,26 @@ COMPOSE="docker compose"
 cd "$DIR"
 
 # ---------- 解析 pytest -rA 输出：数 PASS/FAIL ----------
-# 从 "short test summary info" 段统计，按文件名分 func / vuln
+# 从所有 "short test summary info" 段统计，按文件名分 func / vuln
 parse_pytest() {  # $1 = 日志文件 → echo "func_pass func_fail vuln_pass vuln_fail vuln_skip"
   local log="$1"
   python3 - "$log" <<'PY'
 import re, sys
 txt = open(sys.argv[1], encoding='utf-8', errors='replace').read()
-# 取最后一个 summary 段
-idx = txt.rfind('short test summary info')
-seg = txt[idx:] if idx >= 0 else txt
-fp = ff = vp = vf = vs = 0
-for line in seg.splitlines():
+# 统计**所有** summary 段（run-tests.sh 可能分两段各跑一次 pytest，日志里就有两个 summary），
+# 按 node id 去重（同一测试出现多次以最后一次为准）
+status_of = {}
+in_summary = False
+for line in txt.splitlines():
+    if 'short test summary info' in line:
+        in_summary = True; continue
+    if in_summary and re.match(r'^=+ .*\d+ (passed|failed|error|skipped)', line.strip()):
+        in_summary = False; continue          # 最终计数行，本段结束
+    if not in_summary: continue
     m = re.match(r'^(PASSED|FAILED|SKIPPED|ERROR)\s+(\S+)', line.strip())
-    if not m: continue
-    status, node = m.group(1), m.group(2)
+    if m: status_of[m.group(2)] = m.group(1)
+fp = ff = vp = vf = vs = 0
+for node, status in status_of.items():
     if 'test_func' in node:
         if status == 'PASSED': fp += 1
         elif status in ('FAILED', 'ERROR'): ff += 1

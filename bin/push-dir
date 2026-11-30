@@ -1,24 +1,56 @@
 #!/bin/bash
 # push-dir —— 把本地目录打包同步到服务器（走 rs 的 stdin 通道，不受命令行长度限制）
-#   push-dir <本地目录> <服务器目标父目录>
-# 结果：<服务器目标父目录>/<本地目录basename>/ 与本地一致
-# 排除 trace/（agent trace 只在本地交付包里，服务器用不上）
-set -euo pipefail
+#   push-dir <本地目录> [服务器目标父目录]
+# 结果：<服务器目标父目录>/<本地目录basename>/ 与本地一致，并逐文件校验 md5（VERIFIED / MISMATCH）
+#
+# 目标父目录可省略，默认 $VULNLAB_ROOT/deliverables。传字面量 '$VULNLAB_ROOT/deliverables' 或
+# '/deliverables'（调用方 shell 把空变量展开掉了）都正确落到 $VULNLAB_ROOT 下 —— 这里统一解析，
+# 不依赖调用方的引号习惯。之前正是因为 $VULNLAB_ROOT 在本地被展开成空串，文件被推到了容器的 /deliverables，
+# 真实目录从未更新却照样打印 PUSHED。
+# 排除 trace/（agent trace 只在本地交付包里，服务器用不上）。
+set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SRC="$(cd "${1:?用法: push-dir <本地目录> <服务器父目录>}" && pwd)"
-DST_PARENT="${2:?缺服务器父目录}"
+CONFIG="${VULNLAB_CONFIG:-$HERE/../config.sh}"
+# shellcheck source=/dev/null
+. "$CONFIG"
+ROOT="${VULNLAB_ROOT:?config.sh 里必须设置 VULNLAB_ROOT}"
+SRC="$(cd "${1:?用法: push-dir <本地目录> [服务器父目录]}" && pwd)"
+DST_PARENT="${2:-\$VULNLAB_ROOT/deliverables}"
 NAME="$(basename "$SRC")"
+# 解析目标：字面量 $VULNLAB_ROOT / ${VULNLAB_ROOT} → 真实路径；不在 ROOT 下的路径 → 挂到 ROOT 下
+DST_PARENT="${DST_PARENT//\$\{VULNLAB_ROOT\}/$ROOT}"
+DST_PARENT="${DST_PARENT//\$VULNLAB_ROOT/$ROOT}"
+case "$DST_PARENT" in
+  "$ROOT"|"$ROOT"/*) ;;
+  /*) DST_PARENT="$ROOT$DST_PARENT" ;;
+  *) DST_PARENT="$ROOT/$DST_PARENT" ;;
+esac
+DST="$DST_PARENT/$NAME"
 TGZ="$(mktemp -t push-dir).tgz"; SH="$(mktemp -t push-dir).sh"
 trap 'rm -f "$TGZ" "$SH"' EXIT
 # 不带 macOS 的 xattr/元数据（否则服务器上的 GNU tar 会刷一屏 "Ignoring unknown extended header keyword"）
-COPYFILE_DISABLE=1 tar -C "$(dirname "$SRC")" --no-xattrs --no-mac-metadata --exclude="$NAME/trace" -czf "$TGZ" "$NAME"
+COPYFILE_DISABLE=1 tar -C "$(dirname "$SRC")" --no-xattrs --no-mac-metadata --exclude="$NAME/trace" -czf "$TGZ" "$NAME" || { echo "[push-dir] 本地打包失败" >&2; exit 1; }
 B64="$(base64 < "$TGZ" | tr -d '\n')"
 cat > "$SH" <<SCRIPT
-mkdir -p '$DST_PARENT'
-if echo '$B64' | base64 -d | tar --warning=no-unknown-keyword -C '$DST_PARENT' -xzf -; then
-  echo "PUSHED:\$(find '$DST_PARENT/$NAME' -type f | wc -l) files"
+mkdir -p '$DST' || exit 1
+# no-timestamp：本机与服务器时钟差几秒，GNU tar 会刷 "time stamp ... in the future"
+if echo '$B64' | base64 -d | tar --warning=no-unknown-keyword --warning=no-timestamp -C '$DST_PARENT' -xzf -; then
+  find '$DST' -name '._*' -delete 2>/dev/null      # 清掉早期推送残留的 macOS AppleDouble 文件
+  echo "PUSHED:\$(find '$DST' -type f | wc -l) files → $DST"
 else
   echo "[push-dir] 服务器端解包失败（${NAME}）" >&2; exit 1
 fi
 SCRIPT
-"$HERE/rs" -f "$SH"
+"$HERE/rs" -f "$SH" || exit 1
+
+# ---- 逐文件校验：本地每个文件（除 trace/）在远端的 md5 必须一致（远端多出的 logs/ 等不管）----
+LOCAL_LIST="$(cd "$SRC" && find . -type f -not -path './trace/*' -print0 | sort -z | xargs -0 md5 -r | awk '{p=$2; sub(/^\.\//,"",p); print $1, p}')"
+REMOTE_LIST="$("$HERE/rs" "cd '$DST' && find . -type f -not -path './trace/*' -print0 | sort -z | xargs -0 md5sum | awk '{p=\$2; sub(/^\\.\\//,\"\",p); print \$1, p}'")"
+PROBLEM="$(awk 'NR==FNR{want[$2]=$1; next} ($2 in want){ if (want[$2] != $1) print "changed  " $2; delete want[$2] } END { for (f in want) print "missing  " f }' <(printf '%s\n' "$LOCAL_LIST") <(printf '%s\n' "$REMOTE_LIST"))"
+if [ -z "$PROBLEM" ]; then
+  echo "VERIFIED: $(printf '%s\n' "$LOCAL_LIST" | grep -c '') 个文件 md5 与服务器一致"
+else
+  echo "MISMATCH: 本地与服务器 md5 不一致：" >&2
+  printf '%s\n' "$PROBLEM" | head -10 >&2
+  exit 2
+fi
