@@ -334,6 +334,7 @@ ${RULES}
 - 复现步骤（\`docker build\` / \`docker compose up\` / \`docker cp tests\` / \`bash run-tests.sh\` / \`bash solution.sh\` 完整命令）
 - 时间线（从 logs/ 文件时间戳推）
 **清理交付包**（Critic 常指出的点）：solution.sh / tests/*.py 的**注释**里若有 CVE 编号、commit hash、CWE 编号，去掉（task.yaml 更是不能有）。只改注释，不动任何逻辑。
+**清理调试残留**：task-deps/ 只保留 Dockerfile 真正引用的文件（\`grep -o 'task-deps/[A-Za-z0-9_.-]*' Dockerfile\`），其余 probe_*.py 之类是环境搭建阶段的探针脚本，删掉；不要删 Dockerfile 引用的文件。清完同步一次（${PUSH} ${pkgDir}，确认 VERIFIED）。
 **writeup.md 自检**：写完后 \`tail -3 writeup.md\`——文件里不得残留 \`<content>\` / \`</content>\` 之类的工具包装标签（之前出现过末尾孤立一行 \`</content>\`），有就删掉。
 然后核对 CVE-Factory 格式清单：task.yaml / Dockerfile / docker-compose.yaml(可选) / solution.sh / tests/{test_func.py,test_vuln.py,run-tests.sh} / logs/ / verdict.md / writeup.md。缺的列进 missing。
 **除上述注释清理外不改任何已有文件。** 把服务器上的 logs/ 拉回本地 ${pkgDir}/logs/：逐文件 \`${RS} 'cat ${remotePkg}/logs/<name>' > ${pkgDir}/logs/<name>\`（build.log / run-tests-vuln.raw.log / run-tests-fixed.raw.log / solution.log / parse-*.txt）。
