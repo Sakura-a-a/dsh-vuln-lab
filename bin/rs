@@ -56,6 +56,8 @@ _ensure_master() {
 # 远端执行核心：base64 传输，带重试。$1 = 远端要执行的脚本内容（base64）
 _remote() {
   local payload_b64="$1" attempts=6 delay=10
+  # 把本地 config.sh 的 VULNLAB_ROOT 注入远端环境（服务器侧脚本靠它定位工作目录）
+  payload_b64="$(printf 'export VULNLAB_ROOT=%q\n' "$VULNLAB_ROOT" | _b64)$payload_b64"
   for ((i = 1; i <= attempts; i++)); do
     _ensure_master
     if [ "$TARGET" = "container" ] && [ -n "$CONTAINER" ]; then

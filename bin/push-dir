@@ -1,0 +1,14 @@
+#!/bin/bash
+# push-dir —— 把本地目录打包同步到服务器（走 rs 的 base64 通道，不用 stdin）
+#   push-dir <本地目录> <服务器目标父目录>
+# 结果：<服务器目标父目录>/<本地目录basename>/ 与本地一致
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SRC="$(cd "${1:?用法: push-dir <本地目录> <服务器父目录>}" && pwd)"
+DST_PARENT="${2:?缺服务器父目录}"
+NAME="$(basename "$SRC")"
+TGZ="$(mktemp -t push-dir).tgz"
+trap 'rm -f "$TGZ"' EXIT
+tar -C "$(dirname "$SRC")" -czf "$TGZ" "$NAME"
+B64="$(base64 < "$TGZ" | tr -d '\n')"
+"$HERE/rs" "mkdir -p '$DST_PARENT' && echo '$B64' | base64 -d | tar -C '$DST_PARENT' -xzf - && echo PUSHED:\$(find '$DST_PARENT/$NAME' -type f | wc -l) files"

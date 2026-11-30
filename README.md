@@ -15,11 +15,31 @@ recon 弹药库检查 ──► analyze 情报分析 ──► plan 环境规划
 
 ## 它解决什么
 
-- **代码编排，不靠模型自觉**：四阶段由 JS 流水线驱动，每个阶段是独立的子智能体，必须返回 JSON Schema 校验过的结构化结果
-- **断点续跑**：产物落盘 `.mantis-state/<CVE>/`，超时后再跑一次命令接着做；已有 ACCEPT 结论则 1 次探测直接返回
-- **收敛控制**：每阶段有完成标准 + 工具调用上限；整条流水线 25 分钟墙钟；子智能体禁止 `send_message` 拉主模型下水
-- **持久 SSH 会话**：内置 `rs` 助手（ControlMaster，~100ms/次），agent 不再手写 ssh 重试循环
-- **可开关、可卸载**：设置页一个开关；不要了点「卸载」或跑脚本，DSH 恢复原状
+- **独立于 CVE-GENIE**：自己定位版本、搭环境、写测试、写补丁，不依赖任何外部复现工具
+- **CVE-Factory 格式交付**：`task.yaml` / `Dockerfile` / `tests/{test_func,test_vuln,run-tests.sh}` / `solution.sh` / `writeup.md` / `logs/`
+- **四象限差分验证（机器判定）**：漏洞版必须 `func PASS + vuln FAIL`，修复版必须 `func PASS + vuln PASS`——由服务器端 `quadrant.sh` 解析 `pytest -rA` 判定，不是 agent 自评
+- **盲构建**：Builder 看不到 tests/ 和 fix.patch，防止它为通过测试"定制"环境
+- **按需 Validator/Solver**：四象限不达标才唤醒 agent 修（各 ≤3 轮），不白烧 token
+- **PoC 质量分级 P1–P5** + 24 类 CWE 的 payload 表与运行时判定标准（禁 `open().read()` 源码匹配冒充 PoC）
+- **Critic 对抗审查**：四象限通过后再查"测试是否太松 / 补丁是否作弊 / 环境是否造假 / task.yaml 是否泄露 CVE"
+- **断点续跑**：产物落盘，超时后再跑一次命令接着做
+- **持久 SSH 会话**：内置 `rs` 助手（ControlMaster，~100ms/次）
+
+```
+/vuln-lab CVE-2024-4340
+   │
+   ▼
+① Analyzer   → public.md / for_generator.md / for_builder.md
+② Generator  → test_vuln.py（漏洞版 FAIL/修复版 PASS）+ test_func.py + run-tests.sh + fix.patch + task.yaml
+③ Builder    → Dockerfile (+compose)         【盲构建】
+     验收门 A ─ quadrant.sh --vuln-only ──► func 全 PASS + vuln 全 FAIL？否 → Validator（≤3）
+④ Patcher    → solution.sh
+     验收门 B ─ quadrant.sh ─────────────► 修复版 func 全 PASS + vuln 全 PASS？否 → Solver（≤3）
+⑤ Critic     → verdict.md                   （对抗审查，REJECT 则带阶段反馈退出）
+⑥ Packager   → writeup.md + 清单核对
+```
+
+`--v1` 保留早期版本（调 CVE-GENIE 主链路 / 手工两段式 / flag 验证）作 fallback。
 
 ## 安装
 
@@ -57,7 +77,9 @@ vuln-lab/
 ├── config.example.sh         # 服务器配置模板（复制为 config.sh）
 ├── install.sh / uninstall.sh # 一键安装 / 卸载，完全对称
 ├── bin/rs                    # 远程执行助手（持久会话 + base64 + 自动重试 + 后台任务）
-├── .dsh/skills/              # 11 个技能：vuln-env-build（编排）、vuln-server-ops（服务器手册）、mantis-* ×9
+├── bin/push-dir              # 本地目录 → 服务器（走 rs 的 base64 通道，tar 管道过不了 rs）
+├── bin/quadrant.sh           # 四象限执行器（服务器端跑：build → cp tests → pytest -rA → 解析 → JSON）
+├── .dsh/skills/              # 12 个技能：cve-test-generator（测试写法/P1-P5/CWE 表）、vuln-env-build、vuln-server-ops、mantis-* ×9
 └── dsh-plugin-vuln-lab/          # 插件 1：skill provider + 设置页开关
     dsh-plugin-vuln-lab-command/  # 插件 2：/vuln-lab 命令 + 流水线脚本 + 「漏洞复现模式」预设
 ```
@@ -77,4 +99,4 @@ vuln-lab/
 
 ## 致谢
 
-CVE-GENIE（UCSB，CCS'26）、Google Mantis（skills 方法论，Apache-2.0）、DeepSeek Harness 的插件机制。本仓库 MIT。
+CVE-GENIE（UCSB，CCS'26）、[CVE-Factory](https://github.com/livecvebench/CVE-Factory)（交付格式、盲构建/Validator 机制、P1-P5 分级与 CWE 参考，MIT）、Google Mantis（skills 方法论，Apache-2.0）、DeepSeek Harness 的插件机制。本仓库 MIT。

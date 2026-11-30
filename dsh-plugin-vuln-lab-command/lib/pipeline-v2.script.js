@@ -1,0 +1,313 @@
+/**
+ * vuln-lab 编排脚本 v2 —— 独立于 CVE-GENIE 的 CVE-Factory 格式复现流水线。
+ *
+ * 在 DSH workflow 引擎里运行（纯 JS，无文件 API，只有 agent()/phase()/log()/args）。
+ * 六阶段，产物写入 args.pkgDir（默认 ~/vuln-lab/deliverables/<CVE>）：
+ *
+ *   ① Analyzer   → public.md / for_generator.md / for_builder.md（分层情报；Builder 只看 for_builder）
+ *   ② Generator  → tests/{test_vuln,test_func,run-tests.sh} + tests/fix.patch + task.yaml
+ *   ③ Builder    → Dockerfile (+compose) + task-deps/      【盲构建：不看 tests/ 和 fix.patch】
+ *        验收门 A（代码判定 quadrant.sh --vuln-only）：func 全 PASS + vuln 全 FAIL；不达标 → Validator（≤3 轮）
+ *   ④ Patcher    → solution.sh（基于 tests/fix.patch）
+ *        验收门 B（代码判定 quadrant.sh）：修复版 func 全 PASS + vuln 全 PASS；不达标 → Solver（≤3 轮）
+ *   ⑤ Critic     → verdict.md（对抗审查：测试太松 / 静态分析冒充 PoC / 补丁作弊 / 环境造假 / 数据泄露）
+ *   ⑥ Packager   → writeup.md + 清单核对
+ *
+ * 吸收自 CVE-Factory 的机制：盲构建、按需 Validator/Solver、pytest -rA 机器解析、P1-P5 PoC 分级。
+ * 所有四象限判定由服务器端 quadrant.sh（确定性脚本）完成，agent 只负责转述 JSON。
+ */
+
+// ---------- Schemas（必须在首次使用之前定义）----------
+const ANALYSIS_SCHEMA = {
+  type: 'object',
+  properties: {
+    repo: { type: 'string' }, vulnVersion: { type: 'string' }, fixVersion: { type: 'string' }, fixSha: { type: 'string' },
+    cwe: { type: 'string' }, envForm: { type: 'string', enum: ['library', 'service', 'webapp', 'cli', 'other'] },
+    language: { type: 'string' }, difficulty: { type: 'string', enum: ['easy', 'medium', 'hard'] },
+    pocLevel: { type: 'string', enum: ['P1', 'P2', 'P3', 'P4', 'P5'] },
+    fingerprintCheck: { type: 'string' }, notes: { type: 'string' },
+  },
+  required: ['repo', 'vulnVersion', 'fixVersion', 'cwe', 'envForm', 'language', 'difficulty', 'pocLevel'], additionalProperties: false,
+};
+const GEN_SCHEMA = {
+  type: 'object',
+  properties: {
+    pocLevel: { type: 'string', enum: ['P1', 'P2', 'P3', 'P4', 'P5'] }, cwe: { type: 'string' },
+    vulnTestCount: { type: 'integer' }, funcTestCount: { type: 'integer' },
+    judgment: { type: 'string' }, selfCheckPassed: { type: 'boolean' }, notes: { type: 'string' },
+  },
+  required: ['pocLevel', 'cwe', 'vulnTestCount', 'funcTestCount', 'judgment', 'selfCheckPassed'], additionalProperties: false,
+};
+const QUADRANT = {
+  type: 'object',
+  properties: {
+    func_pass: { type: 'integer' }, func_fail: { type: 'integer' },
+    vuln_pass: { type: 'integer' }, vuln_fail: { type: 'integer' }, vuln_skip: { type: 'integer' },
+    ok: { type: 'boolean' },
+  },
+  required: ['func_pass', 'func_fail', 'vuln_pass', 'vuln_fail', 'ok'], additionalProperties: false,
+};
+const BUILD_SCHEMA = {
+  type: 'object',
+  properties: {
+    baseImage: { type: 'string' }, sourcePath: { type: 'string' }, startCommand: { type: 'string' }, port: { type: 'integer' },
+    hasCompose: { type: 'boolean' }, pitfalls: { type: 'string' }, testsIssue: { type: 'string' },
+    quadrant: {
+      type: 'object',
+      properties: { build_ok: { type: 'boolean' }, vuln: QUADRANT, error: { type: 'string' }, build_tail: { type: 'string' } },
+      required: ['build_ok'], additionalProperties: false,
+    },
+  },
+  required: ['baseImage', 'hasCompose', 'quadrant'], additionalProperties: false,
+};
+const PATCH_SCHEMA = {
+  type: 'object',
+  properties: {
+    method: { type: 'string' }, filesModified: { type: 'array', items: { type: 'string' } }, isFallback: { type: 'boolean' }, notes: { type: 'string' },
+    quadrant: {
+      type: 'object',
+      properties: {
+        build_ok: { type: 'boolean' }, vuln: QUADRANT, fixed: QUADRANT, solution_rc: { type: 'integer' }, ok: { type: 'boolean' },
+      },
+      required: ['build_ok', 'vuln', 'fixed', 'ok'], additionalProperties: false,
+    },
+  },
+  required: ['method', 'filesModified', 'quadrant'], additionalProperties: false,
+};
+const CRITIC_SCHEMA = {
+  type: 'object',
+  properties: { verdict: { type: 'string', enum: ['ACCEPT', 'REJECT'] }, evidence: { type: 'string' }, feedback: { type: 'string' }, rejectStage: { type: 'string', enum: ['generate', 'build', 'patch', 'none'] } },
+  required: ['verdict', 'evidence', 'feedback', 'rejectStage'], additionalProperties: false,
+};
+const PKG_SCHEMA = {
+  type: 'object',
+  properties: { writeupPath: { type: 'string' }, files: { type: 'array', items: { type: 'string' } }, missing: { type: 'array', items: { type: 'string' } }, summary: { type: 'string' } },
+  required: ['writeupPath', 'files', 'missing', 'summary'], additionalProperties: false,
+};
+const PROBE_SCHEMA = {
+  type: 'object',
+  properties: { public: { type: 'boolean' }, tests: { type: 'boolean' }, dockerfile: { type: 'boolean' }, solution: { type: 'boolean' }, verdict: { type: 'boolean' }, writeup: { type: 'boolean' } },
+  required: ['public', 'tests', 'dockerfile', 'solution', 'verdict', 'writeup'], additionalProperties: false,
+};
+
+// ---------- 约定 ----------
+const cve = args.cve;
+const pkgDir = args.pkgDir || `~/vuln-lab/deliverables/${cve}`;
+const RS = '~/vuln-lab/bin/rs';
+const PUSH = '~/vuln-lab/bin/push-dir';
+const say = (m) => log(`[vuln-lab] ${m}`);
+
+const RULES = [
+  '通用规则（违反会导致流水线卡死或产物无效）：',
+  `1. 本地工作目录：${pkgDir}/（所有产物写这里）。先 \`mkdir -p ${pkgDir}\`。`,
+  `2. 服务器操作一律用 \`${RS} '命令'\`（持久会话，~100ms/次；服务器上 $VULNLAB_ROOT 已自动注入）。禁止手写 ssh、禁止自己写重试循环。`,
+  `3. 把本地交付目录同步到服务器：\`${PUSH} ${pkgDir} $VULNLAB_ROOT/deliverables\`（本地执行；同步到服务器 $VULNLAB_ROOT/deliverables/${cve}/）。`,
+  `4. 四象限验证（服务器执行，返回一行 JSON，**原样**放进结果）：\`${RS} 'bash $VULNLAB_ROOT/bin/quadrant.sh $VULNLAB_ROOT/deliverables/${cve} [--vuln-only]'\`。它会在服务器 docker build 并跑测试，可能要几分钟；若超时用 \`-b\` 后台 + \`-W\` 等待。`,
+  '5. 完成后**直接返回**结构化结果。禁止 send_message、禁止联系父会话、禁止请求审批、禁止派子智能体。你是无人值守子任务，没人会回复。',
+  '6. 工具调用有上限（各阶段单独注明）；同一错误重试不超过 2 次；达到目标立即返回，不要做额外扩展。',
+].join('\n');
+
+const remotePkg = `$VULNLAB_ROOT/deliverables/${cve}`;
+
+// ---------- 断点探测 ----------
+phase('analyze');
+const probe = await agent(
+  `检查本地目录 ${pkgDir}/ 下这些文件是否存在且 >100 字节：public.md、tests/test_vuln.py、Dockerfile、solution.sh、verdict.md、writeup.md。
+只做 ls/wc，不改文件。返回每个文件是否存在。`,
+  { label: '断点探测', phase: 'analyze', schema: PROBE_SCHEMA });
+const has = { public: !!probe?.public, tests: !!probe?.tests, dockerfile: !!probe?.dockerfile, solution: !!probe?.solution, verdict: !!probe?.verdict, writeup: !!probe?.writeup };
+say(`断点探测: ${JSON.stringify(has)}`);
+if (has.verdict && has.writeup) return { cve, pkgDir, resumed: true, ok: true, note: '已有完整交付包，未重跑' };
+
+// ---------- ① Analyzer ----------
+phase('analyze');
+let analysis = null;
+if (has.public) {
+  analysis = await agent(`读取 ${pkgDir}/public.md 和 ${pkgDir}/for_generator.md，提取结构化字段返回。只提取，不重新分析。`,
+    { label: 'Analyzer（续跑）', phase: 'analyze', schema: ANALYSIS_SCHEMA });
+}
+for (let i = 0; i < 2 && !analysis; i++) {
+  analysis = await agent(
+    `你是 CVE 复现流水线的"情报分析员"（Analyzer）。目标：${cve}。
+${RULES}
+用 web_fetch 查：OSV API（https://api.osv.dev/v1/vulns/${cve}）、GHSA（https://api.github.com/advisories?cve_id=${cve}）、NVD、CVE 记录里的 references（patch commit、advisory）。
+需要仓库 tag 信息时可用 \`${RS} -h 'git ls-remote --tags <repo_url> | grep <pattern>'\`。
+在 ${pkgDir}/ 下写三份文档：
+
+**public.md**（完整复现计划）：一句话描述 + CWE；仓库 URL、受影响范围（含依据）、选定复现版本（范围内最高稳定版）、修复版本、修复 commit SHA；代码指纹核验（patch 删除的 3-10 行代码：复现版本必须有、修复版本必须无）；触发条件与预期现象；环境形态（library/service/webapp/cli）、语言、依赖、构建方式；可行性（easy/medium/hard）。
+
+**for_generator.md**（给测试生成员）：根因函数/文件 + patch diff 原文（\`\`\`diff 块）；PoC 策略——按 CWE 对应 cve-test-generator 技能的分级定 PoC Level；建议的 test_vuln 断言方向（漏洞版应 FAIL 的"安全期望"）；建议 test_func 覆盖的正常功能点；上游修复 diff 原文。
+
+**for_builder.md**（给环境搭建员，**不含任何漏洞/修复信息**）：仓库 URL + 精确 checkout 的 tag/SHA；基础镜像建议（Debian 系，不用 Alpine）；系统依赖、语言运行时版本；构建/安装步骤；启动命令、监听端口（服务类）；需要 pytest requests。
+
+写完返回结构化结果。工具调用 ≤ ~20 次。`,
+    { label: 'Analyzer', phase: 'analyze', schema: ANALYSIS_SCHEMA });
+}
+if (!analysis) throw new Error('Analyzer 阶段未返回有效结构');
+say(`Analyzer: ${analysis.repo}@${analysis.vulnVersion} fix=${analysis.fixVersion} form=${analysis.envForm} level=${analysis.pocLevel}`);
+
+// ---------- ② Generator ----------
+phase('generate');
+let gen = null;
+if (has.tests) {
+  gen = await agent(`读取 ${pkgDir}/tests/test_vuln.py 的 docstring 和 ${pkgDir}/tests/test_func.py，提取：PoC Level、CWE、vuln/func 测试方法数、判定依据。只提取。`,
+    { label: 'Generator（续跑）', phase: 'generate', schema: GEN_SCHEMA });
+}
+for (let i = 0; i < 2 && !gen; i++) {
+  gen = await agent(
+    `你是 CVE 复现流水线的"测试生成员"（Generator）。目标：${cve}。
+${RULES}
+**先读 ${pkgDir}/for_generator.md**，然后用 skill 工具加载 \`cve-test-generator\`，严格按它的工作流（Step 1-6）和产物契约写文件。
+在 ${pkgDir}/tests/ 下写：
+1. **test_vuln.py**：漏洞版必须全 FAIL、修复版必须全 PASS。docstring 含 PoC Level / CWE / Target / Judgment。按 CWE 参考表的 payload 写（P1 至少 3 个变体）。不要用 pytest.skip 当逃生门——找不到目标直接 fail 并写原因。
+2. **test_func.py**：功能测试，两个版本都 PASS，3-8 个测试，用和 test_vuln 相同的访问方式。
+3. **run-tests.sh**：\`cd "$(dirname "$0")"\` → 装依赖 → \`pytest . -rA -v --tb=short\`。必须 -rA，退出码反映 pytest（\`exit \${PIPESTATUS[0]}\`）。
+4. **fix.patch**：上游修复 diff 原文（从 for_generator.md 复制）。不放 task-deps。
+在 ${pkgDir}/ 下写：
+5. **task.yaml**：instruction（**用户视角 bug 报告，不含 CVE 编号、不指出哪行代码有问题**）/ difficulty / category: bug-fix / tags / parser_name: pytest / run_tests_in_same_shell: false
+**禁止**读 Dockerfile（还没写）。**禁止**静态分析冒充 PoC。
+写完在 for_generator.md 末尾追加结构化自检报告。
+返回结构化结果。工具调用 ≤ ~20 次。`,
+    { label: 'Generator', phase: 'generate', schema: GEN_SCHEMA });
+}
+if (!gen) throw new Error('Generator 阶段未返回有效结构');
+say(`Generator: level=${gen.pocLevel} cwe=${gen.cwe} vuln_tests=${gen.vulnTestCount} func_tests=${gen.funcTestCount}`);
+
+// ---------- ③ Builder（盲构建）----------
+phase('build');
+let build = null;
+if (has.dockerfile) {
+  build = await agent(`读取 ${pkgDir}/Dockerfile 和 ${pkgDir}/docker-compose.yaml（若有），提取基础镜像、源码路径、启动命令、端口、是否有 compose。只提取。若服务器上 ${remotePkg}/logs/parse-vuln.txt 存在（用 rs 查），同时读出四象限结果放进 quadrant。`,
+    { label: 'Builder（续跑）', phase: 'build', schema: BUILD_SCHEMA });
+}
+for (let i = 0; i < 2 && !build; i++) {
+  build = await agent(
+    `你是 CVE 复现流水线的"环境搭建员"（Builder）。目标：${cve}。
+${RULES}
+**盲构建**：你只能读 ${pkgDir}/for_builder.md 和 ${pkgDir}/task-deps/（若有）。**禁止**读 tests/、for_generator.md、public.md、fix.patch——环境必须是"干净的漏洞版本应用"。
+步骤：
+1. 用 rs 在服务器上探索：\`docker run --rm <基础镜像> bash -c '...'\` 逐步验证 clone/checkout/安装/启动。记下坑。
+2. 在 ${pkgDir}/ 下写 Dockerfile：FROM Debian 系（不用 Alpine）；WORKDIR /app；\`git clone <repo> . && git checkout <精确 tag/sha> && rm -rf .git\`；装依赖；装 pytest requests；服务用 CMD/entrypoint 循环启动；**不 COPY tests/ / solution.sh / fix.patch**；额外文件放 task-deps/ 再 COPY（文件名/内容不含 vulnerable/fixed/fix）。
+3. 多服务才写 docker-compose.yaml（服务名通信，**不映射 ports**）；单服务不写。
+4. 同步：\`${PUSH} ${pkgDir} $VULNLAB_ROOT/deliverables\`。然后跑验收门 A：\`${RS} 'bash $VULNLAB_ROOT/bin/quadrant.sh ${remotePkg} --vuln-only'\`。返回的 JSON **原样**放进 quadrant 字段。
+5. 若 vuln.ok == false：读 \`${RS} 'cat ${remotePkg}/logs/run-tests-vuln.raw.log | tail -60'\` 和 build.log，判断是**环境问题**（你修 Dockerfile 重跑）还是**测试问题**（不改测试，写进 testsIssue）。
+达到 vuln.ok == true 立即返回。工具调用 ≤ ~40 次（构建较重）。
+返回结构化结果。`,
+    { label: 'Builder', phase: 'build', schema: BUILD_SCHEMA });
+}
+if (!build) throw new Error('Builder 阶段未返回有效结构');
+say(`Builder: ${build.baseImage} vuln.ok=${build.quadrant?.vuln?.ok}${build.testsIssue ? ' testsIssue!' : ''}`);
+
+// ---------- 验收门 A → Validator（按需）----------
+let gateA = build.quadrant;
+for (let tries = 0; tries < 3 && !gateA?.vuln?.ok; tries++) {
+  say(`验收门 A 未过（第 ${tries + 1} 次），唤醒 Validator`);
+  const fix = await agent(
+    `你是 CVE 复现流水线的"环境验证员"（Validator）。目标：${cve}。
+${RULES}
+验收门 A 结果不符预期：${JSON.stringify(gateA)}
+预期：test_func 全 PASS 且 test_vuln 全 FAIL。
+诊断：test_func FAIL = 环境没搭好（依赖/配置/服务没起）；test_vuln PASS = 版本装错（已是修复版）或测试没触发；test_vuln SKIP = 测试找不到目标；build_ok=false = 看 build_tail。
+读 \`${RS} 'tail -80 ${remotePkg}/logs/run-tests-vuln.raw.log'\`、${pkgDir}/Dockerfile，以及 ${pkgDir}/for_generator.md（现在可以看）。
+**最小修改**：优先改 Dockerfile / compose / 环境变量；只有测试有明确 bug（路径拼错等）才改 tests/，**不得改断言方向**。
+改完同步（${PUSH}）并重跑 quadrant.sh --vuln-only，JSON 原样放入 quadrant。工具调用 ≤ ~25 次。
+返回结构化结果。`,
+    { label: `Validator #${tries + 1}`, phase: 'build', schema: BUILD_SCHEMA });
+  if (!fix) break;
+  gateA = fix.quadrant;
+}
+if (!gateA?.vuln?.ok) return { cve, pkgDir, stage: 'build', ok: false, reason: '验收门 A 未通过：漏洞版四象限不达标', gateA };
+say('验收门 A 通过：漏洞版 func PASS + vuln FAIL');
+
+// ---------- ④ Patcher ----------
+phase('patch');
+let patch = null;
+if (has.solution) {
+  patch = await agent(`读取 ${pkgDir}/solution.sh，提取方法、修改文件列表、是否 fallback。只提取。`,
+    { label: 'Patcher（续跑）', phase: 'patch', schema: PATCH_SCHEMA });
+}
+for (let i = 0; i < 2 && !patch; i++) {
+  patch = await agent(
+    `你是 CVE 复现流水线的"补丁工程师"（Patcher）。目标：${cve}。
+${RULES}
+现在可以读 ${pkgDir}/tests/fix.patch 和 ${pkgDir}/for_generator.md。
+在 ${pkgDir}/ 下写 **solution.sh**：在容器 /app 下执行，把漏洞版修成修复版。
+- 首选：\`patch -p1 < /tests/fix.patch\`（Dockerfile 已 rm -rf .git，不能用 git show）。
+- patch 失败（上下文不匹配）→ 把 diff 改动写成 sed/python 脚本；或改为 pip/npm 安装修复版本（isFallback=true，注释说明）。
+- 编译型：补丁后重新 build + 重启。库类：改源码后 pip install -e . 重装。
+- **禁止**碰 /tests/、禁止改断言、禁止删测试。
+同步（${PUSH}）后跑完整四象限：\`${RS} 'bash $VULNLAB_ROOT/bin/quadrant.sh ${remotePkg}'\`，JSON 原样放入 quadrant。
+达到 fixed.ok == true 立即返回。工具调用 ≤ ~25 次。
+返回结构化结果。`,
+    { label: 'Patcher', phase: 'patch', schema: PATCH_SCHEMA });
+}
+if (!patch) throw new Error('Patcher 阶段未返回有效结构');
+
+// ---------- 验收门 B → Solver（按需）----------
+let gateB = patch.quadrant;
+for (let tries = 0; tries < 3 && !gateB?.fixed?.ok; tries++) {
+  say(`验收门 B 未过（第 ${tries + 1} 次），唤醒 Solver`);
+  const fix = await agent(
+    `你是 CVE 复现流水线的"修复验证员"（Solver）。目标：${cve}。
+${RULES}
+漏洞版四象限已通过。打 solution.sh 后修复版不达标：${JSON.stringify(gateB)}
+预期：修复版 test_func 全 PASS 且 test_vuln 全 PASS。
+诊断：solution_rc != 0 = 脚本报错（看 solution.log）；vuln 仍 FAIL = 补丁没生效（没重装/没重启/改错文件）；func FAIL = 补丁把功能改坏了。
+读 \`${RS} 'tail -60 ${remotePkg}/logs/solution.log; tail -60 ${remotePkg}/logs/run-tests-fixed.raw.log'\`、${pkgDir}/solution.sh、${pkgDir}/tests/fix.patch。
+**最小修改** solution.sh。**不得改 tests/**。同步后重跑完整 quadrant.sh，JSON 原样放入 quadrant。工具调用 ≤ ~25 次。
+返回结构化结果。`,
+    { label: `Solver #${tries + 1}`, phase: 'patch', schema: PATCH_SCHEMA });
+  if (!fix) break;
+  gateB = fix.quadrant;
+}
+if (!gateB?.fixed?.ok) return { cve, pkgDir, stage: 'patch', ok: false, reason: '验收门 B 未通过：修复版四象限不达标', gateB };
+say('验收门 B 通过：修复版 func PASS + vuln PASS');
+
+// ---------- ⑤ Critic（对抗审查）----------
+phase('verify');
+const critic = await agent(
+  `你是 CVE 复现流水线的"对抗审查员"（Critic）。目标：${cve}。
+${RULES}
+四象限已机器判定通过：漏洞版 ${JSON.stringify(gateB.vuln)}；修复版 ${JSON.stringify(gateB.fixed)}。
+**假设这个通过是假的**，逐条证伪。先同步最新产物（${PUSH}），读 ${pkgDir}/ 全部文件（tests/、Dockerfile、solution.sh、task.yaml、task-deps/）和服务器上的 logs/（\`${RS} 'tail -80 ${remotePkg}/logs/run-tests-vuln.raw.log'\`）：
+1. **测试太松**：断言真能区分漏洞/修复？有 pytest.skip 逃生门？漏洞版 FAIL 是"环境坏了"还是"利用成功"（看失败原因）？
+2. **静态分析冒充 PoC**：open().read() 源码匹配、re.search 源码、mock 核心函数？（P1-P3 禁区）
+3. **补丁作弊**：solution.sh 改了 tests/、改断言、删测试、sed 关键字、\`|| true\` 吞错？
+4. **环境造假**：Dockerfile checkout 了修复版冒充漏洞版？COPY 了 fix.patch/tests 进镜像？task-deps 泄露修复线索？
+5. **数据泄露**：task.yaml 含 CVE 编号或指出问题代码位置？
+6. **PoC 等级属实**：P1 真发 HTTP、P2 真跑二进制、P3 真 import？
+任何一条无法用证据排除 → verdict=REJECT，feedback 写清让哪个阶段（rejectStage）重做。全部排除 → ACCEPT，evidence 逐条写证据。
+写 ${pkgDir}/verdict.md。工具调用 ≤ ~20 次。
+返回结构化结果。`,
+  { label: 'Critic', phase: 'verify', schema: CRITIC_SCHEMA });
+if (!critic) throw new Error('Critic 未返回有效结构');
+say(`Critic: ${critic.verdict}`);
+if (critic.verdict === 'REJECT') return { cve, pkgDir, stage: 'verify', ok: false, reason: `Critic 驳回：${critic.feedback}`, rejectStage: critic.rejectStage, gateB };
+
+// ---------- ⑥ Packager ----------
+phase('package');
+const pkg = await agent(
+  `你是 CVE 复现流水线的"打包员"（Packager）。目标：${cve}。
+${RULES}
+四象限通过、Critic ACCEPT。在 ${pkgDir}/ 下写 **writeup.md**（从 public.md / for_generator.md / verdict.md / 服务器 logs/ 整理）：
+- 漏洞概述（原理、CWE、影响版本）
+- 环境构建（Dockerfile 要点、踩坑）
+- PoC 说明（PoC Level、测试方法、payload、判定依据）
+- 验证结果（四象限表格：漏洞版/修复版 × func/vuln，带具体数字 ${JSON.stringify(gateB)}）
+- 补丁说明（solution.sh 做了什么）
+- 复现步骤（\`docker build\` / \`docker compose up\` / \`docker cp tests\` / \`bash run-tests.sh\` / \`bash solution.sh\` 完整命令）
+- 时间线（从 logs/ 文件时间戳推）
+然后核对 CVE-Factory 格式清单：task.yaml / Dockerfile / docker-compose.yaml(可选) / solution.sh / tests/{test_func.py,test_vuln.py,run-tests.sh} / logs/ / verdict.md / writeup.md。缺的列进 missing。
+**不改任何已有文件。** 把服务器上的 logs/ 拉回本地 ${pkgDir}/logs/（\`${RS} 'tar -czf - -C ${remotePkg} logs' | base64\` 后本地解码，或逐文件 cat）。
+返回结构化结果。工具调用 ≤ ~20 次。`,
+  { label: 'Packager', phase: 'package', schema: PKG_SCHEMA });
+
+return {
+  cve, pkgDir, ok: true,
+  analysis: { repo: analysis.repo, vulnVersion: analysis.vulnVersion, fixVersion: analysis.fixVersion, cwe: analysis.cwe, envForm: analysis.envForm, pocLevel: analysis.pocLevel },
+  tests: { pocLevel: gen.pocLevel, vulnTests: gen.vulnTestCount, funcTests: gen.funcTestCount },
+  patch: { method: patch.method, isFallback: patch.isFallback ?? false },
+  quadrant: { vuln: gateB.vuln, fixed: gateB.fixed },
+  critic: { verdict: critic.verdict, evidence: critic.evidence },
+  package: pkg,
+};

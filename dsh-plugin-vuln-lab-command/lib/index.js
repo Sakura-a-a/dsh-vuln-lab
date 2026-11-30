@@ -10,45 +10,66 @@
  *     绑在命令上会在 5 分钟被 abort，编排脚本被杀、已派出的子智能体变成孤儿继续烧 token。
  */
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import { PIPELINE_SCRIPT, PIPELINE_META } from './pipeline.js';
+import { PIPELINES } from './pipeline.js';
 
 export const name = 'vuln-lab-command';
 export const inject = ['commands', 'workflowEngine', 'jobs', 'agents'];
 
 const CVE_RE = /^CVE-\d{4}-\d{4,}$/i;
-const PIPELINE_BUDGET_MS = 25 * 60 * 1000; // 整条流水线墙钟上限（含驳回重做轮次）
-const USAGE = '用法: /vuln-lab CVE-YYYY-NNNNN　—— 启动四阶段复现流水线（情报分析→环境规划→执行复现→对抗验证）';
+const PIPELINE_BUDGET_MS = 40 * 60 * 1000; // 整条流水线墙钟上限（v2 含两轮 docker build + 四象限）
+const USAGE = '用法: /vuln-lab CVE-YYYY-NNNNN [--v1]　—— v2（默认）：CVE-Factory 格式交付（Dockerfile+tests+solution+writeup）；--v1：旧版 flag 验证流程';
 
+function quadRow(q) {
+  if (!q) return '（无数据）';
+  return `func ${q.func_pass}✓/${q.func_fail}✗ · vuln ${q.vuln_pass}✓/${q.vuln_fail}✗${q.vuln_skip ? `/${q.vuln_skip}skip` : ''} → ${q.ok ? '✅' : '❌'}`;
+}
 function summarize(result, cve) {
-  // 续跑分支只返回 { cve, stateDir, resumed, note, verdict }，没有 analysis/plan/build —— 单独渲染，别显示成 "?" / "未成功"
+  // 续跑：已有完整交付包
   if (result?.resumed) {
+    return [`## vuln-lab：${cve}（断点续跑）`, '', `- ${result.note ?? '已有完整交付包，未重跑'}`, `- 产物目录：${result.pkgDir ?? `~/vuln-lab/deliverables/${cve}`}`].join('\n');
+  }
+  const dir = result?.pkgDir ?? `~/vuln-lab/deliverables/${cve}`;
+  // v2：阶段失败
+  if (result?.ok === false && result?.stage) {
+    const gate = result.gateA ?? result.gateB ?? {};
     return [
-      `## vuln-lab 流水线结果：${cve}（断点续跑）`,
-      '',
-      `- ${result.note ?? '检测到已有结论，未重跑'}`,
-      `- 对抗验证：${result.verdict?.decision === 'ACCEPT' ? '✅ ACCEPT' : result.verdict?.decision === 'REJECT' ? '❌ REJECT' : '⚠️ ' + (result.verdict?.decision ?? '未知')}`,
-      result.verdict?.evidence ? `- 证据摘要：${result.verdict.evidence}` : '',
-      '',
-      `产物目录：${result.stateDir ?? `.mantis-state/${cve}`}（完整过程见 recon.md / analysis.md / env-plan.md / run-log.md / verdict.md）`,
+      `## vuln-lab：${cve} —— ❌ 未通过（阶段：${result.stage}）`, '',
+      `- 原因：${result.reason ?? ''}`,
+      result.rejectStage ? `- Critic 要求重做阶段：${result.rejectStage}` : '',
+      gate.build_ok === false ? `- 构建失败：${(gate.build_tail ?? gate.error ?? '').slice(0, 400)}` : '',
+      gate.vuln ? `- 漏洞版四象限：${quadRow(gate.vuln)}` : '',
+      gate.fixed ? `- 修复版四象限：${quadRow(gate.fixed)}` : '',
+      gate.solution_rc !== undefined ? `- solution.sh 退出码：${gate.solution_rc}` : '',
+      '', `产物目录：${dir}（已完成阶段的文件已落盘，再跑一次 \`/vuln-lab ${cve}\` 从断点续跑）`,
     ].filter(Boolean).join('\n');
   }
-  const v = result?.verdict ?? {};
-  const b = result?.build ?? {};
-  const a = result?.analysis ?? {};
-  const lines = [
-    `## vuln-lab 流水线结果：${cve}`,
-    '',
+  // v2：成功
+  if (result?.ok === true && result?.quadrant) {
+    const a = result.analysis ?? {}, t = result.tests ?? {}, p = result.patch ?? {}, pk = result.package ?? {};
+    return [
+      `## vuln-lab：${cve} —— ✅ 复现成功（CVE-Factory 格式交付）`, '',
+      `| | test_func | test_vuln |`, `|---|---|---|`,
+      `| 漏洞版 | ${result.quadrant.vuln.func_pass} PASS / ${result.quadrant.vuln.func_fail} FAIL | **${result.quadrant.vuln.vuln_fail} FAIL**（利用成功） |`,
+      `| 修复版 | ${result.quadrant.fixed.func_pass} PASS / ${result.quadrant.fixed.func_fail} FAIL | **${result.quadrant.fixed.vuln_pass} PASS**（已修复） |`,
+      '',
+      `- 项目：${a.repo ?? '?'} @ ${a.vulnVersion ?? '?'} → 修复 ${a.fixVersion ?? '?'} · ${a.cwe ?? '?'} · ${a.envForm ?? '?'} · PoC ${t.pocLevel ?? a.pocLevel ?? '?'}`,
+      `- 测试：${t.vulnTests ?? '?'} 个漏洞测试 + ${t.funcTests ?? '?'} 个功能测试`,
+      `- 补丁：${p.method ?? '?'}${p.isFallback ? '（fallback：安装修复版本）' : ''}`,
+      `- Critic：${result.critic?.verdict ?? '?'}`,
+      pk.missing?.length ? `- ⚠ 缺失文件：${pk.missing.join(', ')}` : '- 交付包文件齐全',
+      '', `产物目录：${dir}`, '```', 'task.yaml / Dockerfile [docker-compose.yaml] / solution.sh', 'tests/{test_func.py, test_vuln.py, run-tests.sh} / logs/ / verdict.md / writeup.md', '```',
+      '', '复现：`cd ' + dir + ' && docker compose up -d --build && docker cp tests/. <container>:/tests/ && docker exec <container> bash -c "cd /tests && bash run-tests.sh"`',
+    ].join('\n');
+  }
+  // v1 兜底（旧结构）
+  const v = result?.verdict ?? {}; const b = result?.build ?? {}; const a = result?.analysis ?? {};
+  return [
+    `## vuln-lab 流水线结果：${cve}（v1）`, '',
     `- 环境形态：${a.envForm ?? '?'} / ${a.language ?? '?'} / 难度 ${a.difficulty ?? '?'}`,
-    `- 规划：版本 ${result?.plan?.version ?? '?'}，路线 ${result?.plan?.route ?? '?'}`,
-    `- 复现：${b.success ? '✅ 成功' : '❌ 未成功'}${b.pocPath ? `，PoC: ${b.pocPath}` : ''}${b.failureReason ? `，原因: ${b.failureReason}` : ''}`,
-    `- 对抗验证：${v.decision === 'ACCEPT' ? '✅ ACCEPT' : '❌ REJECT'}（${v.attempts ?? '?'} 轮）`,
-    '',
-    '### 验证证据',
-    v.evidence || '（无）',
-    '',
-    `产物目录：${result?.stateDir ?? `.mantis-state/${cve}`}（recon.md / analysis.md / env-plan.md / run-log.md / verdict.md）`,
-  ];
-  return lines.join('\n');
+    `- 复现：${b.success ? '✅ 成功' : '❌ 未成功'}${b.pocPath ? `，PoC: ${b.pocPath}` : ''}`,
+    `- 对抗验证：${v.decision === 'ACCEPT' ? '✅ ACCEPT' : v.decision === 'REJECT' ? '❌ REJECT' : v.decision ?? '?'}`,
+    '', '### 验证证据', v.evidence || '（无）', '', `产物目录：${result?.stateDir ?? `.mantis-state/${cve}`}`,
+  ].join('\n');
 }
 
 export function apply(ctx) {
@@ -57,8 +78,11 @@ export function apply(ctx) {
     description: '启动漏洞复现四阶段流水线（情报分析→环境规划→执行复现→对抗验证）',
     input: { hint: 'CVE-YYYY-NNNNN' },
     handler: async (invocation) => {
-      const cve = invocation.rawInput.trim().toUpperCase();
+      const parts = invocation.rawInput.trim().split(/\s+/);
+      const cve = (parts[0] || '').toUpperCase();
+      const useV1 = parts.includes('--v1');
       if (!CVE_RE.test(cve)) return { kind: 'error', text: USAGE };
+      const pipe = useV1 ? PIPELINES.v1 : PIPELINES.v2;
       try {
         const jobs = ctx.get('jobs');
         if (jobs === undefined) return { kind: 'error', text: '后台任务服务不可用（需要 @deepseek-ai/dsh-jobs）' };
@@ -70,9 +94,9 @@ export function apply(ctx) {
           // run 在 job 的 starter 里启动，不带命令的 signal —— 由 job 的生命周期管理取消
           run: () => {
             run = ctx.workflowEngine.start({
-              script: PIPELINE_SCRIPT,
-              meta: { ...PIPELINE_META, name: `vuln-lab-${cve.toLowerCase()}` },
-              args: { cve, stateDir: `.mantis-state/${cve}` },
+              script: pipe.script,
+              meta: { ...pipe.meta, name: `vuln-lab-${cve.toLowerCase()}` },
+              args: pipe.args(cve),
               parent: invocation.agent,
             });
             // 墙钟预算：DSH 没有子智能体步数上限，脚本沙箱也没有 timer，只能在 host 侧兜底。
@@ -122,7 +146,7 @@ export function apply(ctx) {
               content: [{ type: 'text', text: [
                 `${cve} 漏洞复现流水线`,
                 '',
-                `流水线已作为后台任务 ${jobId} 启动（预计 10–15 分钟，硬上限 25 分钟）。`,
+                `流水线已作为后台任务 ${jobId} 启动（v2：CVE-Factory 格式交付，预计 20–35 分钟，硬上限 40 分钟）。`,
                 '请只回复一句"已启动，等待结果"，不要调用任何工具。结果到达时你会收到通知。',
               ].join('\n') }],
               source: { kind: 'user' },
@@ -135,7 +159,7 @@ export function apply(ctx) {
             `🚀 流水线已启动：**${cve}**`,
             '',
             `- 后台任务 ID：\`${jobId}\`（四阶段：弹药库检查 → 情报分析 → 环境规划 → 执行复现 → 对抗验证）`,
-            '- 预计 10–15 分钟（硬上限 25 分钟，超时自动取消并保留已完成阶段）。进度看侧栏「后台任务」，或查看工作区 `.mantis-state/' + cve + '/` 下的阶段产物',
+            '- v2 流水线（CVE-Factory 格式交付）预计 20–35 分钟，硬上限 40 分钟。进度看侧栏「后台任务」；产物在 `~/vuln-lab/deliverables/' + cve + '/`（task.yaml / Dockerfile / tests/ / solution.sh / writeup.md）',
             '- 完成后结果会自动投递到本会话；中途要停：在后台任务面板里 kill 该任务',
           ].join('\n'),
         };
