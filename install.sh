@@ -64,7 +64,7 @@ p, hosts = sys.argv[1], sys.argv[2:]
 s = open(p).read()
 block = ("    # 连接复用（vuln-lab 加）：建连后每次 ~100ms，不受跳板机抖动影响\n"
          "    ControlMaster auto\n    ControlPath ~/.ssh/cm/%C\n    ControlPersist 8h\n"
-         "    ServerAliveInterval 30\n    ServerAliveCountMax 6\n")
+         "    ServerAliveInterval 10\n    ServerAliveCountMax 3\n")
 for host in hosts:
     m = re.search(rf"(Host {re.escape(host)}\n(?:    [^\n]*\n)+)", s)
     if m is None:

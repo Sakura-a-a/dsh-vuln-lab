@@ -2,12 +2,12 @@
 # rs —— 远程执行助手：把命令送到你的服务器（或服务器上的容器）执行。
 #
 # 用法：
-#   rs '命令'                   # 在目标环境执行（默认进容器，见 config.sh）
+#   rs '命令'                   # 在目标环境执行（默认进容器，见 config.sh），退出码 = 远端命令退出码
 #   rs -h '命令'                # 在宿主机执行
 #   rs -f 本地脚本.sh            # 把本地脚本送到目标环境执行（自动 base64，免引号地狱）
-#   rs -b '命令'                # 后台执行：命令以 setsid nohup 分离，立即返回 BG_ID
+#   rs -b '命令'                # 后台执行：提交后立即返回 BG_ID（命令在远端分离运行，不依赖连接）
 #   rs -L <BG_ID>               # 查看后台任务日志（tail -40）
-#   rs -W <BG_ID>               # 等待后台任务完成（10s 轮询到 EXIT=）
+#   rs -W <BG_ID>               # 等待后台任务完成并取回全部输出（退出码 = 远端命令退出码）
 #
 # 配置：~/vuln-lab/config.sh（从 config.example.sh 复制）。三个变量：
 #   VULNLAB_SSH_HOST   服务器 ssh 别名（必填）
@@ -16,8 +16,12 @@
 #
 # 原理：
 #   - ssh 走 ControlMaster（install.sh 会给你的 Host 加 8h 复用），第一次建连后每次 ~100ms
-#   - 命令用 base64 单行传输，远端解码执行 —— 彻底避开两层 ssh 的引号嵌套
-#   - 断连自动重试（最多 6 次，退避 10s→60s），master 掉了自动重建
+#   - 脚本经 stdin 送到目标环境（base64 内嵌），不受命令行长度限制，也避开两层 ssh 的引号嵌套
+#   - 分离执行 + 轮询：命令以 setsid nohup 在目标环境里分离运行，输出落 /tmp/rs-runs/<ID>.log，
+#     结束时写 <ID>.rc；本地只是轮询取结果。连接断了命令照跑，重连后用同一个 ID 继续等 —— 永不重复执行
+#   - 严格区分"连接失败"和"命令失败"：只有拿不到哨兵行 __RS_RC= 才算连接失败并重连；
+#     命令自己返回非零（grep 无匹配、pytest 漏洞版 FAIL、build 失败）原样返回，不重试
+#   - 重连不会杀共享的 ControlMaster（并行跑多条流水线时，杀 master 会让别人的会话全部陪葬）
 
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -31,7 +35,7 @@ HOST_ALIAS="$VULNLAB_SSH_HOST"
 export VULNLAB_ROOT="${VULNLAB_ROOT:-}"
 
 TARGET="container"   # container | host
-MODE="run"           # run | bg | file | log | wait
+MODE="run"           # run | file | bg | log | wait
 SCRIPT_FILE=""; LOG_ID=""
 
 while getopts "hf:bL:W:" opt; do
@@ -46,63 +50,104 @@ while getopts "hf:bL:W:" opt; do
 done
 shift $((OPTIND - 1))
 
-_ensure_master() {
-  if ! ssh -O check "$HOST_ALIAS" 2>&1 | grep -q "Master running"; then
-    ssh -o ConnectTimeout=20 -o ControlMaster=auto -o ControlPersist=8h -fN "$HOST_ALIAS" 2>/dev/null || true
-    sleep 1
-  fi
-}
+case "$MODE" in
+  run|bg) [ $# -eq 0 ] && { sed -n '2,16p' "${BASH_SOURCE[0]}"; exit 1; } ;;
+  file) [ -f "$SCRIPT_FILE" ] || { echo "[rs] 脚本不存在: $SCRIPT_FILE" >&2; exit 1; } ;;
+  log|wait) [[ "${LOG_ID:-}" =~ ^rs-[0-9]+-[0-9]+$ ]] || { echo "[rs] 需要 BG_ID（rs-<秒>-<pid>），收到：${LOG_ID:-}" >&2; exit 1; } ;;
+esac
 
-# 远端执行核心：base64 传输，带重试。$1 = 远端要执行的脚本内容（base64）
-_remote() {
-  local payload_b64="$1" attempts=6 delay=10
-  # 把本地 config.sh 的 VULNLAB_ROOT 注入远端环境（服务器侧脚本靠它定位工作目录）
-  payload_b64="$(printf 'export VULNLAB_ROOT=%q\n' "$VULNLAB_ROOT" | _b64)$payload_b64"
-  for ((i = 1; i <= attempts; i++)); do
-    _ensure_master
-    if [ "$TARGET" = "container" ] && [ -n "$CONTAINER" ]; then
-      # 两层：宿主机解码 → 通过 ssh 送进容器执行
-      if ssh -o ConnectTimeout=20 "$HOST_ALIAS" "echo $payload_b64 | base64 -d > /tmp/rs-payload.\$\$ && ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=no $CONTAINER 'bash -s' < /tmp/rs-payload.\$\$; rc=\$?; rm -f /tmp/rs-payload.\$\$; exit \$rc" 2>/dev/null; then
-        return 0
-      fi
-    else
-      if ssh -o ConnectTimeout=20 "$HOST_ALIAS" "echo $payload_b64 | base64 -d | bash" 2>/dev/null; then
-        return 0
-      fi
-    fi
-    [ $i -lt $attempts ] && { echo "[rs] 连接失败，第 $i 次重试（${delay}s 后）..." >&2; ssh -O exit "$HOST_ALIAS" 2>/dev/null; sleep $delay; delay=$((delay * 2 > 60 ? 60 : delay * 2)); }
-  done
-  echo "[rs] 放弃：$attempts 次重试均失败" >&2
-  return 1
+# 保活：10s × 3 次，半开连接最多 30s 就被判定断开（命令行选项优先于 ~/.ssh/config）
+SSH_OPTS=(-o ConnectTimeout=20 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes)
+INNER_SSH="ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o ServerAliveInterval=10 -o ServerAliveCountMax=3 $CONTAINER"
+
+_ensure_master() {
+  if ! ssh -O check "$HOST_ALIAS" 2>/dev/null | grep -q "Master running"; then
+    ssh "${SSH_OPTS[@]}" -o ControlMaster=auto -o ControlPersist=8h -fN "$HOST_ALIAS" 2>/dev/null || true
+  fi
 }
 
 _b64() { base64 | tr -d '\n'; }
 
+# 目标环境侧的包装器（附着在 ssh 会话上；真正的命令是它拉起的分离进程）
+#   $1 = RUN_ID   $2 = 命令脚本 base64（log / wait 模式为空）   $3 = wait | nowait | tail
+#   幂等：第一次到达时启动分离进程；之后（重连 / -W）再到达只轮询，不重复启动。
+_wrapper() {
+  local id="$1" payload="$2" how="$3"
+  cat <<WRAP
+R=/tmp/rs-runs; ID="$id"; mkdir -p "\$R"
+find "\$R" -mmin +2880 -type f -delete 2>/dev/null      # 清两天前的旧记录
+if [ ! -e "\$R/\$ID.started" ]; then
+  [ -n "$payload" ] || { echo "[rs] 没有这个 RUN：\$ID"; exit 0; }
+  echo "$payload" | base64 -d > "\$R/\$ID.sh"
+  : > "\$R/\$ID.started"
+  setsid nohup bash -c "bash '\$R/\$ID.sh'; echo \\\$? > '\$R/\$ID.rc'" > "\$R/\$ID.log" 2>&1 < /dev/null &
+fi
+case "$how" in
+  nowait) exit 0 ;;
+  tail) tail -40 "\$R/\$ID.log" 2>/dev/null; exit 0 ;;
+esac
+while [ ! -e "\$R/\$ID.rc" ]; do sleep 1; done
+cat "\$R/\$ID.log"
+exit "\$(cat "\$R/\$ID.rc")"
+WRAP
+}
+
+# 把包装器送到目标环境执行并取回结果。$1 = 包装器脚本文本
+# 全局 RC = 远端退出码；返回 0 = 连接正常，1 = 连接失败（没拿到哨兵行）
+_ssh_run() {
+  local wrap="$1" out rc last body
+  local remote
+  if [ "$TARGET" = "container" ] && [ -n "$CONTAINER" ]; then
+    remote="$INNER_SSH 'bash -s' 2>&1; echo __RS_RC=\$?"     # 两层：stdin 一路透传进容器；哨兵 = 容器内 bash 的退出码
+  else
+    remote='bash -s 2>&1; echo __RS_RC=$?'
+  fi
+  _ensure_master
+  [ -z "${RS_DEBUG:-}" ] || printf '%s' "$wrap" > /tmp/rs-wrap-debug.sh
+  out="$(printf '%s' "$wrap" | ssh "${SSH_OPTS[@]}" "$HOST_ALIAS" "$remote" 2>&1)"
+  rc=$?
+  if [[ "$out" == *$'\n'* ]]; then last="${out##*$'\n'}"; body="${out%$'\n'*}"; else last="$out"; body=""; fi
+  [ -z "${RS_DEBUG:-}" ] || printf '[rs debug] ssh rc=%s sentinel=[%s] body_lines=%s\n' "$rc" "$last" "$(printf '%s' "$body" | grep -c '')" >&2
+  if [[ "$last" == __RS_RC=* ]]; then
+    RC="${last#__RS_RC=}"
+    [ -n "$body" ] && printf '%s\n' "$body"
+    return 0
+  fi
+  [ -n "$out" ] && printf '%s\n' "$out" >&2
+  [ "$rc" -eq 255 ] || printf '[ssh] exit %s（没拿到哨兵行）\n' "$rc" >&2
+  return 1
+}
+
+# 命令脚本 → base64（先注入 VULNLAB_ROOT，服务器侧脚本靠它定位工作目录）。$1 = 脚本文本
+_payload() { printf 'export VULNLAB_ROOT=%q\n' "$VULNLAB_ROOT"; printf '%s\n' "$1"; }
+
+# 提交并（可选）等待。$1 = RUN_ID，$2 = 命令脚本文本（空 = 只取结果），$3 = wait | nowait | tail
+_dispatch() {
+  local id="$1" script="$2" how="$3" attempts=40 delay=5 i pb=""
+  [ -n "$script" ] && pb="$(_payload "$script" | _b64)"
+  for ((i = 1; i <= attempts; i++)); do
+    if _ssh_run "$(_wrapper "$id" "$pb" "$how")"; then
+      [ "$how" = nowait ] && echo "BG_ID=$id"
+      return "$RC"
+    fi
+    [ $i -lt $attempts ] || break
+    echo "[rs] 连接失败，第 $i 次重连（${delay}s 后；命令在远端继续运行，RUN_ID=${id}）" >&2
+    sleep "$delay"; delay=$((delay * 2 > 30 ? 30 : delay * 2))
+  done
+  echo "[rs] 放弃：$attempts 次重连均失败。命令可能仍在远端运行，可用 rs -W $id 取回结果" >&2
+  return 255
+}
+
+# 长命令提示：15s 后在 stderr 提示 RUN_ID —— 本地若被 DSH 工具超时杀掉，还能用 -W 取回结果
+HINT_PID=""
+_hint() { ( sleep 15; echo "[rs] 仍在运行 RUN_ID=${1}（若本地超时/断连，可用 rs -W ${1} 取回结果）" >&2 ) & HINT_PID=$!; }
+trap 'kill "$HINT_PID" 2>/dev/null' EXIT
+
+ID="rs-$(date +%s)-$$"
 case "$MODE" in
-  run)
-    [ $# -eq 0 ] && { sed -n '2,16p' "${BASH_SOURCE[0]}"; exit 1; }
-    _remote "$(printf '%s' "$1" | _b64)"
-    ;;
-  file)
-    [ -f "$SCRIPT_FILE" ] || { echo "[rs] 脚本不存在: $SCRIPT_FILE" >&2; exit 1; }
-    _remote "$(_b64 < "$SCRIPT_FILE")"
-    ;;
-  bg)
-    [ $# -eq 0 ] && { sed -n '2,16p' "${BASH_SOURCE[0]}"; exit 1; }
-    LOG_ID="rs-$(date +%s)-$$"
-    REMOTE_SCRIPT="echo \$\$ > /tmp/$LOG_ID.pid; echo STARTED > /tmp/$LOG_ID.log; { $1; } >> /tmp/$LOG_ID.log 2>&1; echo EXIT=\$? >> /tmp/$LOG_ID.log"
-    REMOTE_B64="$(printf '%s' "$REMOTE_SCRIPT" | _b64)"
-    _remote "$(printf '%s' "echo $REMOTE_B64 | base64 -d > /tmp/$LOG_ID.sh; setsid nohup bash /tmp/$LOG_ID.sh > /dev/null 2>&1 < /dev/null & sleep 0.5; echo BG_ID=$LOG_ID" | _b64)"
-    ;;
-  log)
-    _remote "$(printf '%s' "tail -40 /tmp/$LOG_ID.log 2>/dev/null || echo '日志不存在'" | _b64)"
-    ;;
-  wait)
-    for ((i = 0; i < 360; i++)); do
-      out=$(_remote "$(printf '%s' "grep -q '^EXIT=' /tmp/$LOG_ID.log 2>/dev/null && echo DONE || echo RUNNING" | _b64)")
-      [ "$out" = "DONE" ] && break
-      sleep 10
-    done
-    _remote "$(printf '%s' "tail -60 /tmp/$LOG_ID.log" | _b64)"
-    ;;
+  run)  _hint "$ID"; _dispatch "$ID" "$1" wait ;;
+  bg)   _dispatch "$ID" "$1" nowait ;;
+  file) _hint "$ID"; _dispatch "$ID" "$(cat "$SCRIPT_FILE")" wait ;;
+  log)  _dispatch "$LOG_ID" "" tail ;;
+  wait) _dispatch "$LOG_ID" "" wait ;;
 esac

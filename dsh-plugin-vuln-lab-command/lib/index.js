@@ -22,7 +22,7 @@ export const name = 'vuln-lab-command';
 export const inject = ['commands', 'workflowEngine', 'jobs', 'agents'];
 
 const CVE_RE = /^CVE-\d{4}-\d{4,}$/i;
-const PIPELINE_BUDGET_MS = 40 * 60 * 1000; // 整条流水线墙钟上限（v2 含两轮 docker build + 四象限）
+const PIPELINE_BUDGET_MS = 60 * 60 * 1000; // 整条流水线墙钟上限（v2 含多轮 docker build + 四象限；重依赖项目单次 build 就要 3-5 分钟）
 const USAGE = '用法: /vuln-lab CVE-YYYY-NNNNN [--v1]　—— v2（默认）：CVE-Factory 格式交付（Dockerfile+tests+solution+writeup）；--v1：旧版 flag 验证流程';
 
 // 流水线结束后把各阶段子智能体的会话导出成 <pkgDir>/trace/（agent trace）。确定性脚本、无模型调用；失败只记一行，不影响结果。
@@ -172,7 +172,7 @@ export function apply(ctx) {
               content: [{ type: 'text', text: [
                 `${cve} 漏洞复现流水线`,
                 '',
-                `流水线已作为后台任务 ${jobId} 启动（v2：CVE-Factory 格式交付，预计 20–35 分钟，硬上限 40 分钟）。`,
+                `流水线已作为后台任务 ${jobId} 启动（v2：CVE-Factory 格式交付，预计 20–40 分钟，硬上限 60 分钟）。`,
                 '请只回复一句"已启动，等待结果"，不要调用任何工具。结果到达时你会收到通知。',
               ].join('\n') }],
               source: { kind: 'user' },
@@ -185,7 +185,7 @@ export function apply(ctx) {
             `🚀 流水线已启动：**${cve}**`,
             '',
             `- 后台任务 ID：\`${jobId}\`（四阶段：弹药库检查 → 情报分析 → 环境规划 → 执行复现 → 对抗验证）`,
-            '- v2 流水线（CVE-Factory 格式交付）预计 20–35 分钟，硬上限 40 分钟。进度看侧栏「后台任务」；产物在 `~/vuln-lab/deliverables/' + cve + '/`（task.yaml / Dockerfile / tests/ / solution.sh / writeup.md）',
+            '- v2 流水线（CVE-Factory 格式交付）预计 20–40 分钟，硬上限 60 分钟。进度看侧栏「后台任务」；产物在 `~/vuln-lab/deliverables/' + cve + '/`（task.yaml / Dockerfile / tests/ / solution.sh / writeup.md）',
             '- 完成后结果会自动投递到本会话；中途要停：在后台任务面板里 kill 该任务',
           ].join('\n'),
         };

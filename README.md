@@ -23,7 +23,7 @@ recon 弹药库检查 ──► analyze 情报分析 ──► plan 环境规划
 - **PoC 质量分级 P1–P5** + 24 类 CWE 的 payload 表与运行时判定标准（禁 `open().read()` 源码匹配冒充 PoC）
 - **Critic 对抗审查**：四象限通过后再查"测试是否太松 / 补丁是否作弊 / 环境是否造假 / task.yaml 是否泄露 CVE"
 - **断点续跑**：产物落盘，超时后再跑一次命令接着做
-- **持久 SSH 会话**：内置 `rs` 助手（ControlMaster，~100ms/次）
+- **持久 SSH 会话**：内置 `rs` 助手（ControlMaster，~100ms/次）；远端命令分离执行 + 轮询取回——断连不丢、不重跑，退出码原样返回
 
 ```
 /vuln-lab CVE-2024-4340
@@ -89,8 +89,9 @@ bash ~/vuln-lab/install.sh
 vuln-lab/
 ├── config.example.sh         # 服务器配置模板（复制为 config.sh）
 ├── install.sh / uninstall.sh # 一键安装 / 卸载，完全对称
-├── bin/rs                    # 远程执行助手（持久会话 + base64 + 自动重试 + 后台任务）
-├── bin/push-dir              # 本地目录 → 服务器（走 rs 的 base64 通道，tar 管道过不了 rs）
+├── bin/rs                    # 远程执行助手（持久会话；分离执行 + 轮询；-b/-W 后台任务）
+├── bin/push-dir              # 本地目录 → 服务器（打包走 rs 的 stdin 通道）
+├── bin/export-trace.py        # 子智能体会话 → trace/（agent trace）
 ├── bin/quadrant.sh           # 四象限执行器（服务器端跑：build → cp tests → pytest -rA → 解析 → JSON）
 ├── .dsh/skills/              # 12 个技能：cve-test-generator（测试写法/P1-P5/CWE 表）、vuln-env-build、vuln-server-ops、mantis-* ×9
 └── dsh-plugin-vuln-lab/          # 插件 1：skill provider + 设置页开关

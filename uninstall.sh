@@ -73,9 +73,9 @@ p = sys.argv[1]
 s = open(p).read()
 # install.sh 写入的整块（注释行措辞可变）：
 #     # 连接复用（vuln-lab 加）：…
-#     ControlMaster auto / ControlPath ~/.ssh/cm/%C / ControlPersist 8h / ServerAliveInterval 30 / ServerAliveCountMax 6
-with_comment = r"\n    # [^\n]*vuln-lab 加[^\n]*\n    ControlMaster auto\n    ControlPath ~/.ssh/cm/%C\n    ControlPersist 8h\n    ServerAliveInterval 30\n    ServerAliveCountMax 6\n"
-without_comment = r"\n    ControlMaster auto\n    ControlPath ~/.ssh/cm/%C\n    ControlPersist 8h\n    ServerAliveInterval 30\n    ServerAliveCountMax 6\n"
+#     ControlMaster auto / ControlPath ~/.ssh/cm/%C / ControlPersist 8h / ServerAliveInterval 10|30 / ServerAliveCountMax 3|6
+with_comment = r"\n    # [^\n]*vuln-lab 加[^\n]*\n    ControlMaster auto\n    ControlPath ~/.ssh/cm/%C\n    ControlPersist 8h\n    ServerAliveInterval (?:30|10)\n    ServerAliveCountMax (?:6|3)\n"
+without_comment = r"\n    ControlMaster auto\n    ControlPath ~/.ssh/cm/%C\n    ControlPersist 8h\n    ServerAliveInterval (?:30|10)\n    ServerAliveCountMax (?:6|3)\n"
 s, n1 = re.subn(with_comment, "\n", s)
 s, n2 = re.subn(without_comment, "\n", s)
 s = re.sub(r"\n{3,}", "\n\n", s)

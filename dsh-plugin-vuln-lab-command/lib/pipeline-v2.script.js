@@ -104,7 +104,10 @@ const RULES = [
   `3. 把本地交付目录同步到服务器：\`${PUSH} ${pkgDir} $VULNLAB_ROOT/deliverables\`（本地执行；同步到服务器 $VULNLAB_ROOT/deliverables/${cve}/）。`,
   `4. 四象限验证（服务器执行，返回一行 JSON，**原样**放进结果）：\`${RS} 'bash $VULNLAB_ROOT/bin/quadrant.sh $VULNLAB_ROOT/deliverables/${cve} [--vuln-only]'\`。它会在服务器 docker build 并跑测试，可能要几分钟；若超时用 \`-b\` 后台 + \`-W\` 等待。`,
   '5. 完成后**直接返回**结构化结果。禁止 send_message、禁止联系父会话、禁止请求审批、禁止派子智能体。你是无人值守子任务，没人会回复。',
-  '6. 工具调用有上限（各阶段单独注明）；同一错误重试不超过 2 次；达到目标立即返回，不要做额外扩展。',
+  '6. 工具调用有上限（各阶段单独注明，是硬上限）；同一错误重试不超过 2 次；达到目标立即返回，不要做额外扩展。',
+  "7. `rs` 的退出码就是远端命令的退出码，非零**不会**重试；grep 无匹配返回 1 属正常，命令末尾加 `; true` 即可。输出里含远端 stderr。",
+  `8. 超过 1 分钟的命令（docker build / 跑测试 / pip install）一律：\`${RS} -b '…'\` 拿 \`BG_ID=\`，再 \`${RS} -W <BG_ID>\` 等待取回全部输出（\`-L <BG_ID>\` 看进度）。远端分离运行，断连不丢。`,
+  '9. 写文件一律用 write 工具（或 edit），**不要用 bash heredoc 写 Python/正则**——反斜杠经多层转义极易写坏（真实踩坑：test 文件里 \\n 变成真换行，反复修了 20 分钟）。',
 ].join('\n');
 
 const remotePkg = `$VULNLAB_ROOT/deliverables/${cve}`;
@@ -166,8 +169,10 @@ ${RULES}
 在 ${pkgDir}/ 下写：
 5. **task.yaml**：instruction（**用户视角 bug 报告，不含 CVE 编号、不指出哪行代码有问题**）/ difficulty / category: bug-fix / tags / parser_name: pytest / run_tests_in_same_shell: false
 **禁止**读 Dockerfile（还没写）。**禁止**静态分析冒充 PoC。
+**你不搭环境、不验证**：禁止在服务器上 pip install / docker build / 跑测试来试你的测试文件——那是 Builder 和 Validator 的事（测试预期若与真实行为不符，Validator 会修 test_func）。需要核对函数真实行为时只读源码：\`${RS} -h 'git show <tag>:<path>'\`，不执行被测包。
+test_func 的预期值从上游源码或上游测试里抄，不要凭想象。
 写完在 for_generator.md 末尾追加结构化自检报告。
-返回结构化结果。工具调用 ≤ ~20 次。`,
+返回结构化结果。工具调用 ≤ ~25 次（硬上限）。`,
     { label: 'Generator', phase: 'generate', schema: GEN_SCHEMA });
 }
 if (!gen) throw new Error('Generator 阶段未返回有效结构');
@@ -191,7 +196,11 @@ ${RULES}
 3. 多服务才写 docker-compose.yaml（服务名通信，**不映射 ports**）；单服务不写。
 4. 同步：\`${PUSH} ${pkgDir} $VULNLAB_ROOT/deliverables\`。然后跑验收门 A：\`${RS} 'bash $VULNLAB_ROOT/bin/quadrant.sh ${remotePkg} --vuln-only'\`。返回的 JSON **原样**放进 quadrant 字段。
 5. 若 vuln.ok == false：读 \`${RS} 'cat ${remotePkg}/logs/run-tests-vuln.raw.log | tail -60'\` 和 build.log，判断是**环境问题**（你修 Dockerfile 重跑）还是**测试问题**（不改测试，写进 testsIssue）。
-达到 vuln.ok == true 立即返回。工具调用 ≤ ~40 次（构建较重）。
+构建纪律（真实踩坑：privateGPT 这种重依赖项目一次 build 3-5 分钟，反复 --no-cache 重建会耗光预算）：
+- 依赖重（torch / llama-index / chromadb 等）：先在一次性容器里验证关键依赖能装（\`${RS} 'docker run --rm <base> bash -c "pip install …"'\`，用 -b/-W），再写进 Dockerfile，**不要整镜像反复试错**。
+- 自己迭代 build 时**不要加 --no-cache**（用缓存，秒级）；只有 quadrant.sh 做验收时才 --no-cache 全量重建。
+- 每次 build / quadrant 都用 -b + -W，不要让单次工具调用挂到超时。
+达到 vuln.ok == true 立即返回。工具调用 ≤ ~40 次（硬上限）。
 返回结构化结果。`,
     { label: 'Builder', phase: 'build', schema: BUILD_SCHEMA });
 }
@@ -209,7 +218,8 @@ ${RULES}
 预期：test_func 全 PASS 且 test_vuln 全 FAIL。
 诊断：test_func FAIL = 环境没搭好（依赖/配置/服务没起）；test_vuln PASS = 版本装错（已是修复版）或测试没触发；test_vuln SKIP = 测试找不到目标；build_ok=false = 看 build_tail。
 读 \`${RS} 'tail -80 ${remotePkg}/logs/run-tests-vuln.raw.log'\`、${pkgDir}/Dockerfile，以及 ${pkgDir}/for_generator.md（现在可以看）。
-**最小修改**：优先改 Dockerfile / compose / 环境变量；只有测试有明确 bug（路径拼错等）才改 tests/，**不得改断言方向**。
+**最小修改**：优先改 Dockerfile / compose / 环境变量。test_func 的预期值写错（与真实行为不符）→ 以真实行为为准修正 test_func 的断言；test_vuln 的**断言方向绝不能改**（只能修路径/导入/等待逻辑这类明确 bug）。
+每次重跑 quadrant 用 -b + -W。
 改完同步（${PUSH}）并重跑 quadrant.sh --vuln-only，JSON 原样放入 quadrant。工具调用 ≤ ~25 次。
 返回结构化结果。`,
     { label: `Validator #${tries + 1}`, phase: 'build', schema: BUILD_SCHEMA });
