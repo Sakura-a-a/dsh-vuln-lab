@@ -65,6 +65,7 @@ const PATCH_SCHEMA = {
   type: 'object',
   properties: {
     method: { type: 'string' }, filesModified: { type: 'array', items: { type: 'string' } }, isFallback: { type: 'boolean' }, notes: { type: 'string' },
+    testsIssue: { type: 'string' },
     quadrant: {
       type: 'object',
       properties: {
@@ -142,6 +143,14 @@ async function checkFiles(label, dir, names) {
   // 真缺文件时下游自有兜底（Dockerfile 缺 → Builder 全跑；tests 坏 → 验收门不过 → Validator）
   if (!again) { say(`${label}: 产物复核两次无结果，按"不缺"处理`); return []; }
   return again.missing?.length ? again.missing : [];
+}
+// 提取 agent 只是读文件转述，偶尔会把 structured_output 的 JSON 写坏（引擎按 error 结算 → null）。
+// 直接落到全跑要十几分钟，所以先原样再问一次。
+async function extract(prompt, opts) {
+  const r = await agent(prompt, opts);
+  if (r) return r;
+  say(`${opts.label}: 没交上结构化结果，重试一次`);
+  return agent(prompt, { ...opts, label: `${opts.label}·重试` });
 }
 async function withRecover(label, prompt, opts, recoverPrompt) {
   const r = await agent(prompt, opts);
@@ -241,6 +250,7 @@ ${RULES}
 诊断：solution_rc != 0 = 脚本报错（看 solution.log）；vuln 仍 FAIL = 补丁没生效（没重装/没重启/改错文件）；func FAIL = 补丁把功能改坏了。
 读 \`${RS} 'tail -60 ${remotePkg}/logs/solution.log; tail -60 ${remotePkg}/logs/run-tests-fixed.raw.log'\`、${pkgDir}/solution.sh、${pkgDir}/tests/fix.patch。
 本轮只做：诊断 → **最小修改** solution.sh（**不得改 tests/**）→ 同步（${PUSH} ${pkgDir}）→ 重跑一次完整 quadrant.sh（-b + -W）→ 立即返回（不通过也返回）。工具调用 ≤ ~20 次（硬上限）。
+**先判断责任在哪**：如果修复版的真实行为就是这样（上游 fix 本身只提供可选参数、默认行为不变，或测试的预期值与真实行为不符），那不是补丁的问题，**不要硬改补丁去迎合测试**——把"修复版真实行为是什么、测试假设了什么、建议测试怎么改"写进 testsIssue 字段返回，编排器会送回测试生成员重写。只有补丁确实没生效（没重装 / 没重启 / 改错文件）才改 solution.sh。
 返回结构化结果（最后一步必须是 structured_output）。`;
 
 const PROMPT_CRITIC = (round, prev, gate) => `你是 CVE 复现流水线的"对抗审查员"（Critic）。目标：${cve}。
@@ -276,7 +286,7 @@ if (probe?.verdict && probe?.writeup) return { cve, pkgDir, resumed: true, ok: t
 // ---------- ① Analyzer ----------
 async function stageAnalyzer() {
   phase('analyze');
-  let analysis = await agent(EXTRACT_ANALYSIS, { label: 'Analyzer（续跑）', phase: 'analyze', schema: ANALYSIS_SCHEMA });
+  let analysis = await extract(EXTRACT_ANALYSIS, { label: 'Analyzer（续跑）', phase: 'analyze', schema: ANALYSIS_SCHEMA });
   if (analysis) return done(analysis);          // 提取成功 = 三份文档都在，不再做产物检查（检查员误报过）
   for (let i = 0; i < 2; i++) {
     analysis = await withRecover('Analyzer', PROMPT_ANALYZER(), { label: 'Analyzer', phase: 'analyze', schema: ANALYSIS_SCHEMA }, EXTRACT_ANALYSIS);
@@ -295,7 +305,7 @@ async function stageGenerator(feedback) {
   phase('generate');
   // 有驳回意见 → 必须重写，不走提取
   if (!feedback) {
-    const g = await agent(EXTRACT_GEN, { label: 'Generator（续跑）', phase: 'generate', schema: GEN_SCHEMA });
+    const g = await extract(EXTRACT_GEN, { label: 'Generator（续跑）', phase: 'generate', schema: GEN_SCHEMA });
     if (g) return done(g);                     // 提取成功 = 测试文件都在，不再做产物检查
   }
   let gen = null;
@@ -366,6 +376,7 @@ async function stagePatcher(mode, feedback) {
 async function gateBPass(patch) {
   let gate = patch.quadrant;
   let notes = patch.notes || '';
+  let testsIssue = patch.testsIssue || '';     // Solver 判定"是测试预期错了，不是补丁的问题"
   for (let tries = 0; tries < 3 && !gate?.fixed?.ok; tries++) {
     say(`验收门 B 未过（第 ${tries + 1} 次），唤醒 Solver`);
     const fix = await withRecover(`Solver #${tries + 1}`, PROMPT_SOLVER(tries + 1, gate, notes),
@@ -373,10 +384,13 @@ async function gateBPass(patch) {
     if (!fix) break;
     gate = fix.quadrant;
     notes = fix.notes || '';
+    if (fix.testsIssue) testsIssue = fix.testsIssue;
+    // Solver 明确说"测试预期错了"→ 不再派下一个 Solver 硬修补丁，交给主流程回炉 Generator
+    if (!gate?.fixed?.ok && fix.testsIssue) { say('Solver 判定测试预期与修复版真实行为不符，停止修补丁'); break; }
   }
-  if (!gate?.fixed?.ok) return { ok: false, gate, notes };
+  if (!gate?.fixed?.ok) return { ok: false, gate, notes, testsIssue };
   say('验收门 B 通过：修复版 func PASS + vuln PASS');
-  return { ok: true, gate, notes };
+  return { ok: true, gate, notes, testsIssue: '' };
 }
 
 // ---------- ⑤ Critic（对抗审查）----------
@@ -425,7 +439,20 @@ let gateA = await gateAPass(build);
 if (!gateA.ok) return { cve, pkgDir, stage: 'build', ok: false, reason: '验收门 A 未通过：漏洞版四象限不达标', gateA: gateA.gate, notes: gateA.notes };
 let patch = await stagePatcher('auto');
 let gateB = await gateBPass(patch);
-if (!gateB.ok) return { cve, pkgDir, stage: 'patch', ok: false, reason: '验收门 B 未通过：修复版四象限不达标', gateB: gateB.gate, notes: gateB.notes };
+// 门 B 失败但 Solver 判定是测试预期错了 → 回炉重写测试（一次为限），再重验 A/B
+// （真实案例：CVE-2024-12910 上游 fix 只是加了默认 100 的可选 max_depth，测试却要求默认峰值 ≤ 3，Solver 硬修了 15 分钟补丁）
+let regenForTests = false;
+if (!gateB.ok && gateB.testsIssue && !regenForTests) {
+  regenForTests = true;
+  say('验收门 B 未过且 Solver 指出测试预期问题，回炉重写测试');
+  gen = await stageGenerator(`验收门 B 未过，但修复员判定这不是补丁的问题：\n${gateB.testsIssue}\n请据此修正测试（判定仍须锚定运行时行为，不得改成 API 表面检查）。`);
+  build = await stageBuilder('auto');
+  gateA = await gateAPass(build);
+  if (!gateA.ok) return { cve, pkgDir, stage: 'build', ok: false, reason: '回炉重写测试后验收门 A 未通过：漏洞版四象限不达标', gateA: gateA.gate, notes: gateA.notes, testsFeedback: gateB.testsIssue };
+  patch = await stagePatcher('auto');
+  gateB = await gateBPass(patch);
+}
+if (!gateB.ok) return { cve, pkgDir, stage: 'patch', ok: false, reason: '验收门 B 未通过：修复版四象限不达标', gateB: gateB.gate, notes: gateB.notes, testsIssue: gateB.testsIssue };
 
 let critic = null;
 let prevFeedback = '';

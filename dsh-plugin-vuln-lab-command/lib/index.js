@@ -118,6 +118,7 @@ function summarize(result, cve) {
       gate.fixed ? `- 修复版四象限：${quadRow(gate.fixed)}` : '',
       gate.solution_rc !== undefined ? `- solution.sh 退出码：${gate.solution_rc}` : '',
       result.notes ? `- 最后一轮 agent 备注：${String(result.notes).slice(0, 600)}` : '',
+      result.testsIssue ? `- 修复员对测试的意见：${String(result.testsIssue).slice(0, 800)}` : '',
       '', `产物目录：${dir}（已完成阶段的文件已落盘，再跑一次 \`/vuln-lab ${cve}\` 从断点续跑）`,
     ].filter(Boolean).join('\n');
   }
