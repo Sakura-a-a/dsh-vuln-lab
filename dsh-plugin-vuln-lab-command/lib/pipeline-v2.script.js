@@ -265,6 +265,7 @@ ${round > 0 ? `这是第 ${round + 1} 次审查。上一轮驳回意见如下，
 5. **数据泄露**：task.yaml 含 CVE 编号或指出问题代码位置？
 6. **PoC 等级属实**：P1 真发 HTTP、P2 真跑二进制、P3 真 import？
 任何一条无法用证据排除 → verdict=REJECT，feedback 写清让哪个阶段（rejectStage）重做、具体怎么改。全部排除 → ACCEPT，evidence 逐条写证据。
+rejectStage 的判定标准（只看"改哪里才能解决"）：改 tests/ 能解决 → generate；改 Dockerfile / compose / task-deps 才能解决 → build；改 solution.sh 才能解决 → patch。测试写错了就是 generate，不要因为现象出现在环境里就标 build——Builder 看不到 tests/，标错等于让它白重建一次。
 写 ${pkgDir}/verdict.md。工具调用 ≤ ~20 次（硬上限）。
 返回结构化结果。`;
 
@@ -465,14 +466,21 @@ for (;; round++) {
   if (round >= MAX_REDO || !['generate', 'build', 'patch'].includes(critic.rejectStage)) {
     return { cve, pkgDir, stage: 'verify', ok: false, reason: `Critic 驳回（已回炉 ${round} 次）：${prevFeedback}`, rejectStage: critic.rejectStage, gateB: gateB.gate, criticRounds: round + 1 };
   }
-  say(`Critic 驳回（${critic.rejectStage}），第 ${round + 1} 次回炉`);
-  if (critic.rejectStage === 'generate') {
+  // Critic 偶尔会把"改 tests/"的意见标成 build（实测发生过，Builder 白重建一次环境）：
+  // 意见只提测试文件、不提任何环境文件时，按 generate 路由
+  let rejectStage = critic.rejectStage;
+  if (rejectStage === 'build' && /tests?\/|test_vuln|test_func|run-tests/.test(prevFeedback) && !/Dockerfile|compose|task-deps|镜像|环境变量|依赖/.test(prevFeedback)) {
+    say(`Critic 标的是 build，但意见只涉及 tests/，按 generate 回炉`);
+    rejectStage = 'generate';
+  }
+  say(`Critic 驳回（${rejectStage}），第 ${round + 1} 次回炉`);
+  if (rejectStage === 'generate') {
     gen = await stageGenerator(prevFeedback);
     build = await stageBuilder('auto');
     gateA = await gateAPass(build);
     if (!gateA.ok) return { cve, pkgDir, stage: 'build', ok: false, reason: '回炉重写测试后验收门 A 未通过：漏洞版四象限不达标', gateA: gateA.gate, notes: gateA.notes, ...why };
     patch = await stagePatcher('auto');
-  } else if (critic.rejectStage === 'build') {
+  } else if (rejectStage === 'build') {
     build = await stageBuilder('redo', prevFeedback);
     gateA = await gateAPass(build);
     if (!gateA.ok) return { cve, pkgDir, stage: 'build', ok: false, reason: '回炉重建环境后验收门 A 未通过：漏洞版四象限不达标', gateA: gateA.gate, notes: gateA.notes, ...why };
