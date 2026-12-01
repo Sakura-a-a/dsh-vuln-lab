@@ -35,6 +35,7 @@ recon 弹药库检查 ──► analyze 情报分析 ──► plan 环境规划
      验收门 A ─ quadrant.sh --vuln-only ──► func 全 PASS + vuln 全 FAIL？否 → Validator（≤3）
 ④ Patcher    → solution.sh
      验收门 B ─ quadrant.sh ─────────────► 修复版 func 全 PASS + vuln 全 PASS？否 → Solver（≤3）
+                                           Solver 判定是测试预期错了 → 回炉 Generator（1 次），重验 A/B
 ⑤ Critic     → verdict.md                   （对抗审查；REJECT → 按 rejectStage 回炉重做 ≤2 次，下游验收门重验，再审）
 ⑥ Packager   → writeup.md + 清单核对
    收尾（host，无模型）→ bin/export-trace.py 把各阶段子智能体的完整会话导出到 trace/
