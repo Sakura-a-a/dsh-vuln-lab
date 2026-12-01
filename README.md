@@ -104,10 +104,25 @@ vuln-lab/
 - 流水线子智能体在你的服务器上以 **完全权限** 跑命令（它要装依赖、编译、起服务）。请只对隔离的复现服务器用，别指向生产机。
 - `config.sh` 含你的服务器别名和路径，已在 `.gitignore`。
 
+## 实测记录（2026-12-01，DeepSeek V4.1 Flash，服务器 DinD）
+
+| CVE | 类型 | 结果 | 备注 |
+|---|---|---|---|
+| CVE-2024-4340 sqlparse 递归 DoS | 库 / P3 | ✅ 一次通过 | 35 分钟，Critic ACCEPT |
+| CVE-2024-12720 transformers Nougat ReDoS | 库 / P3 | ✅ | 首轮被 rs 重试风暴拖垮，修基础设施后续跑通过 |
+| CVE-2024-4343 privateGPT 命令注入 | 服务 / P3 | ✅ | 重依赖镜像一次 build 3-5 分钟，续跑通过 |
+| CVE-2024-12910 llama_index KnowledgeBaseWebReader 递归 DoS | 库 / P3 | ❌ Critic REJECT | 四象限数字全绿，但测试靠 `max_depth` 形参是否存在区分版本（API 表面回归），被对抗审查驳回 |
+| CVE-2024-39903 solara 静态文件路径穿越 | Web / P2 | ❌ 验收门 A | 8 个 PoC 只有 1 个在漏洞版触发 |
+
+3/5 交付。两条失败都在交付包里保留了完整 trace（`deliverables/<CVE>/trace/`），值得看：12910 的 `verdict.md` 是 Critic 驳回"假通过"的范例。
+
+这一夜暴露并修掉的基础设施问题（都在 trace 里定位）：`rs` 把非零退出当连接失败重试并杀共享 master；`push-dir` 的 `$VULNLAB_ROOT` 被引号吃掉推错目录；`quadrant.sh` 只解析最后一个 pytest summary 段；agent 没用 `structured_output` 交卷被判失败；模型自己展开 `~` 写错目录；DSH 没有子智能体步数/时长上限（Builder 跑过 58 分钟 163 次调用）。对应的机制：分离执行 + 轮询、md5 校验、收卷员、绝对路径、产物检查两步复核、阶段看门狗。
+
 ## 已知限制
 
 - 需要 DSH ≥ 0.2.2-rc（用了 `workflowEngine` / `jobs` / `commands` 服务和 `settings.section` 槽位）
-- 单条流水线 10–15 分钟（首跑）；模型越弱越慢
+- 单条流水线 20–40 分钟（视镜像构建重量）；模型越弱越慢。阶段看门狗保证单个阶段不会吃光全局预算
+- Critic 驳回后目前直接退出（带 rejectStage），不会自动回到对应阶段重做；再跑一次命令会续跑
 - 客户端默认「标准」视图会折叠命令反馈——想看"已启动"文案：设置 → 通用设置 → 工具调用细节 → 「详细」
 - `workflowEngine` 只在预设的 `delegation` 组内可用，所以命令必须挂在预设里（我们自带了预设声明）
 
