@@ -150,7 +150,7 @@ async function withRecover(label, prompt, opts, recoverPrompt) {
 // 各阶段收卷员的提取提示词（必须在首次使用之前定义，续跑分支会先用）
 const EXTRACT_ANALYSIS = `读取 ${pkgDir}/public.md 和 ${pkgDir}/for_generator.md，提取结构化字段返回。只提取，不重新分析。`;
 const EXTRACT_GEN = `读取 ${pkgDir}/tests/test_vuln.py 的 docstring 和 ${pkgDir}/tests/test_func.py，提取：PoC Level、CWE、vuln/func 测试方法数、判定依据（selfCheckPassed 按文件是否存在且语法正确判断）。只提取。`;
-const EXTRACT_BUILD = `读取 ${pkgDir}/Dockerfile 和 ${pkgDir}/docker-compose.yaml（若有），提取基础镜像、源码路径、启动命令、端口、是否有 compose。然后 ${READ_QUAD_VULN}`;
+const EXTRACT_BUILD = `${pkgDir}/Dockerfile 不存在就直接返回 { baseImage: 'unknown', hasCompose: false, quadrant: { build_ok: false, error: 'Dockerfile missing' } }。存在则读取它和 docker-compose.yaml（若有），提取基础镜像、源码路径、启动命令、端口、是否有 compose。然后 ${READ_QUAD_VULN}`;
 const EXTRACT_PATCH = `读取 ${pkgDir}/solution.sh，提取方法、修改文件列表、是否 fallback。然后 ${READ_QUAD_BOTH}`;
 
 // ---------- 断点探测 ----------
@@ -162,13 +162,12 @@ const probe = await agent(
 const has = { public: !!probe?.public, tests: !!probe?.tests, dockerfile: !!probe?.dockerfile, solution: !!probe?.solution, verdict: !!probe?.verdict, writeup: !!probe?.writeup };
 say(`断点探测: ${JSON.stringify(has)}`);
 if (has.verdict && has.writeup) return { cve, pkgDir, resumed: true, ok: true, note: '已有完整交付包，未重跑' };
+// 各阶段一律"先提取、提取不到再全跑"：不用探测结果决定跳过——探测 agent 会把存在的文件报成缺失
+// （实测 public.md 明明 11332 字节却被写成 false，白跑 13 分钟 Analyzer）；提取 agent 读不到文件自然返回 null，自动落到全跑。
 
 // ---------- ① Analyzer ----------
 phase('analyze');
-let analysis = null;
-if (has.public) {
-  analysis = await agent(EXTRACT_ANALYSIS, { label: 'Analyzer（续跑）', phase: 'analyze', schema: ANALYSIS_SCHEMA });
-}
+let analysis = await agent(EXTRACT_ANALYSIS, { label: 'Analyzer（续跑）', phase: 'analyze', schema: ANALYSIS_SCHEMA });
 let analysisMissing = [];
 for (let i = 0; i < 2 && (!analysis || (analysisMissing = await checkFiles('Analyzer', pkgDir, ['public.md', 'for_generator.md', 'for_builder.md'])).length); i++) {
   if (analysis && analysisMissing.length) { say(`Analyzer 产物缺失：${analysisMissing.join(', ')}，重跑`); analysis = null; }
@@ -193,10 +192,7 @@ say(`Analyzer: ${analysis.repo}@${analysis.vulnVersion} fix=${analysis.fixVersio
 
 // ---------- ② Generator ----------
 phase('generate');
-let gen = null;
-if (has.tests) {
-  gen = await agent(EXTRACT_GEN, { label: 'Generator（续跑）', phase: 'generate', schema: GEN_SCHEMA });
-}
+let gen = await agent(EXTRACT_GEN, { label: 'Generator（续跑）', phase: 'generate', schema: GEN_SCHEMA });
 let genMissing = [];
 for (let i = 0; i < 2 && (!gen || (genMissing = await checkFiles('Generator', pkgDir, ['tests/test_vuln.py', 'tests/test_func.py', 'tests/run-tests.sh', 'tests/fix.patch', 'task.yaml'])).length); i++) {
   if (gen && genMissing.length) { say(`Generator 产物缺失：${genMissing.join(', ')}，重跑`); gen = null; }
@@ -223,10 +219,7 @@ say(`Generator: level=${gen.pocLevel} cwe=${gen.cwe} vuln_tests=${gen.vulnTestCo
 
 // ---------- ③ Builder（盲构建）----------
 phase('build');
-let build = null;
-if (has.dockerfile) {
-  build = await agent(EXTRACT_BUILD, { label: 'Builder（续跑）', phase: 'build', schema: BUILD_SCHEMA });
-}
+let build = await agent(EXTRACT_BUILD, { label: 'Builder（续跑）', phase: 'build', schema: BUILD_SCHEMA });
 for (let i = 0; i < 2 && !build; i++) {
   build = await withRecover('Builder',
     `你是 CVE 复现流水线的"环境搭建员"（Builder）。目标：${cve}。
@@ -274,10 +267,7 @@ say('验收门 A 通过：漏洞版 func PASS + vuln FAIL');
 
 // ---------- ④ Patcher ----------
 phase('patch');
-let patch = null;
-if (has.solution) {
-  patch = await agent(EXTRACT_PATCH, { label: 'Patcher（续跑）', phase: 'patch', schema: PATCH_SCHEMA });
-}
+let patch = await agent(EXTRACT_PATCH, { label: 'Patcher（续跑）', phase: 'patch', schema: PATCH_SCHEMA });
 for (let i = 0; i < 2 && !patch; i++) {
   patch = await withRecover('Patcher',
     `你是 CVE 复现流水线的"补丁工程师"（Patcher）。目标：${cve}。
