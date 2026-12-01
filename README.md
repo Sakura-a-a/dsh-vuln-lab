@@ -114,10 +114,10 @@ vuln-lab/
 | CVE-2024-4340 sqlparse 递归 DoS | 库 / P3 | ✅ 一次通过 | 35 分钟，Critic ACCEPT |
 | CVE-2024-12720 transformers Nougat ReDoS | 库 / P3 | ✅ | 首轮被 rs 重试风暴拖垮，修基础设施后续跑通过 |
 | CVE-2024-4343 privateGPT 命令注入 | 服务 / P3 | ✅ | 重依赖镜像一次 build 3-5 分钟，续跑通过 |
-| CVE-2024-12910 llama_index KnowledgeBaseWebReader 递归 DoS | 库 / P3 | ❌ Critic REJECT | 四象限数字全绿，但测试靠 `max_depth` 形参是否存在区分版本（API 表面回归），被对抗审查驳回 |
+| CVE-2024-12910 llama_index KnowledgeBaseWebReader 递归 DoS | 库 / P3 | ✅ 回炉后通过 | 首轮 Critic 驳回"假通过"（测试靠 `max_depth` 形参是否存在区分版本）；加了回炉机制后，经 Solver→Generator、Critic→Generator 两轮回炉，第 3 轮审查 ACCEPT：6 条漏洞测试失败原因全部是真实利用（965 次 new_page、RecursionError） |
 | CVE-2024-39903 solara 静态文件路径穿越 | Web / P2 | ❌ 验收门 A | 8 个 PoC 只有 1 个在漏洞版触发 |
 
-3/5 交付。两条失败都在交付包里保留了完整 trace（`deliverables/<CVE>/trace/`），值得看：12910 的 `verdict.md` 是 Critic 驳回"假通过"的范例。
+4/5 交付。失败的那条（39903）在交付包里保留了完整 trace（`deliverables/<CVE>/trace/`）；12910 的 trace 里能看到 Critic 驳回"假通过"、再经回炉被接受的全过程，值得看。
 
 这一夜暴露并修掉的基础设施问题（都在 trace 里定位）：`rs` 把非零退出当连接失败重试并杀共享 master；`push-dir` 的 `$VULNLAB_ROOT` 被引号吃掉推错目录；`quadrant.sh` 只解析最后一个 pytest summary 段；agent 没用 `structured_output` 交卷被判失败；模型自己展开 `~` 写错目录；DSH 没有子智能体步数/时长上限（Builder 跑过 58 分钟 163 次调用）。对应的机制：分离执行 + 轮询、md5 校验、收卷员、绝对路径、产物检查两步复核、阶段看门狗。
 
