@@ -35,7 +35,7 @@ recon 弹药库检查 ──► analyze 情报分析 ──► plan 环境规划
      验收门 A ─ quadrant.sh --vuln-only ──► func 全 PASS + vuln 全 FAIL？否 → Validator（≤3）
 ④ Patcher    → solution.sh
      验收门 B ─ quadrant.sh ─────────────► 修复版 func 全 PASS + vuln 全 PASS？否 → Solver（≤3）
-⑤ Critic     → verdict.md                   （对抗审查，REJECT 则带阶段反馈退出）
+⑤ Critic     → verdict.md                   （对抗审查；REJECT → 按 rejectStage 回炉重做 ≤2 次，下游验收门重验，再审）
 ⑥ Packager   → writeup.md + 清单核对
    收尾（host，无模型）→ bin/export-trace.py 把各阶段子智能体的完整会话导出到 trace/
 ```
@@ -71,7 +71,9 @@ bash ~/vuln-lab/install.sh
 2. 输入 `/vuln-lab CVE-YYYY-NNNNN`
 3. 会话立刻出现在侧栏（标题 = CVE 编号），进度看侧栏「后台任务」，完成后结果自动投递到会话
 
-产物：`.mantis-state/<CVE>/` 下五个 md + PoC；在服务器上还有搭好的环境。
+可选项：`/vuln-lab CVE-YYYY-NNNNN --scale 1.5`（阶段上限整体放大，模型慢时用）、`--budget Builder=30,Critic=20`（单独调某阶段）、`--redo 2`（Critic 驳回最多回炉几次）。阶段上限也可以在 `config.sh` 里用 `VULNLAB_BUDGET_*` 固定下来（见 `config.example.sh`）。启动文案会列出本次生效的上限。
+
+产物：`~/vuln-lab/deliverables/<CVE>/`（`--v1` 时是 `.mantis-state/<CVE>/`）；服务器上还有搭好的环境。
 
 ## 卸载
 
@@ -121,8 +123,8 @@ vuln-lab/
 ## 已知限制
 
 - 需要 DSH ≥ 0.2.2-rc（用了 `workflowEngine` / `jobs` / `commands` 服务和 `settings.section` 槽位）
-- 单条流水线 20–40 分钟（视镜像构建重量）；模型越弱越慢。阶段看门狗保证单个阶段不会吃光全局预算
-- Critic 驳回后目前直接退出（带 rejectStage），不会自动回到对应阶段重做；再跑一次命令会续跑
+- 单条流水线 20–40 分钟（视镜像构建重量）；模型越弱越慢。阶段看门狗保证单个阶段不会吃光全局预算；上限默认值是按 DeepSeek V4.1 Flash 估的，换模型请用 `--scale` 或 `VULNLAB_BUDGET_*` 调
+- Critic 回炉最多 2 次（`--redo`），每次回炉都要重跑下游验收门，重依赖镜像会明显拉长总时间（总上限默认 120 分钟）
 - 客户端默认「标准」视图会折叠命令反馈——想看"已启动"文案：设置 → 通用设置 → 工具调用细节 → 「详细」
 - `workflowEngine` 只在预设的 `delegation` 组内可用，所以命令必须挂在预设里（我们自带了预设声明）
 

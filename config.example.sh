@@ -12,3 +12,15 @@ VULNLAB_CONTAINER=""                    # 例："dind"
 
 # 服务器上的工作根目录（CVE-GENIE 部署位置、复现产物、主链路都在这下面）
 VULNLAB_ROOT="/workspace/datacon"        # 例：宿主机路径 /data/me/workspace/datacon 对应容器内 /workspace/datacon
+
+# ---- 可选：阶段看门狗上限（分钟）----
+# DSH 不限制子智能体的步数/时长，插件按阶段设墙钟上限，超时就取消流水线（再跑一次会从断点由下一个角色接手）。
+# 默认值按 DeepSeek V4.1 Flash 实测：Analyzer 15 / Generator 15 / Builder 20 / Validator 15 / Solver 15 /
+# Patcher 15 / Critic 12 / Packager 10；辅助 agent（续跑提取、收卷、产物检查）5；整条流水线 120。
+# 模型慢就整体放大，模型快可以缩小：
+#VULNLAB_BUDGET_SCALE=1.5                 # 整体缩放默认值（0.5 = 全部减半）
+#VULNLAB_BUDGET_BUILDER=30                # 单独覆盖某阶段（不受 SCALE 影响）；键名 = 阶段名大写
+#VULNLAB_BUDGET_HELPER=8                  # 辅助 agent
+#VULNLAB_BUDGET_TOTAL=240                 # 整条流水线总上限
+# 命令行也可以只对本次调整：/vuln-lab CVE-XXXX --scale 1.5   --budget Builder=30,Critic=20   --redo 2
+

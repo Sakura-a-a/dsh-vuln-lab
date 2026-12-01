@@ -10,6 +10,7 @@
  *     绑在命令上会在 5 分钟被 abort，编排脚本被杀、已派出的子智能体变成孤儿继续烧 token。
  */
 import { execFile } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -25,15 +26,62 @@ const CVE_RE = /^CVE-\d{4}-\d{4,}$/i;
 // 阶段看门狗：DSH 没有子智能体步数/时长上限，提示词里的"≤ N 次工具调用"约束不住模型
 // （实测 Builder 跑过 163 次、58 分钟不返回，Generator 跑过 423 次）。按 agent 标签给每个阶段设墙钟上限，
 // 超时就取消整条流水线——产物已落盘，再跑一次从断点由下一个角色接手（Builder 超时 → 续跑直接进 Validator）。
-const STAGE_BUDGET_MIN = { Analyzer: 15, Generator: 15, Builder: 20, Validator: 15, Solver: 15, Patcher: 15, Critic: 12, Packager: 10 };
-const HELPER_BUDGET_MIN = 5;   // 断点探测 / 续跑提取 / 收卷员 / 产物检查 / 产物复核
-function stageBudgetMin(label) {
-  if (/(（收卷）|产物检查|产物复核|（续跑）|^断点探测)/.test(label || '')) return HELPER_BUDGET_MIN;
-  const key = Object.keys(STAGE_BUDGET_MIN).find((k) => (label || '').startsWith(k));
-  return key ? STAGE_BUDGET_MIN[key] : HELPER_BUDGET_MIN;
+//
+// 上限（分钟）按模型快慢调，三种方式，优先级从低到高：
+//   1. ~/vuln-lab/config.sh：VULNLAB_BUDGET_SCALE=1.5（整体缩放默认值）；VULNLAB_BUDGET_BUILDER=30（单独覆盖某阶段，不受 scale 影响）
+//   2. 环境变量：同名 VULNLAB_BUDGET_SCALE / VULNLAB_BUDGET_<阶段大写> / VULNLAB_BUDGET_HELPER / VULNLAB_BUDGET_TOTAL
+//   3. 命令行（只对本次）：/vuln-lab CVE-XXXX --scale 1.5   --budget Builder=30,Critic=20   --redo 2
+const DEFAULT_STAGE_BUDGET_MIN = { Analyzer: 15, Generator: 15, Builder: 20, Validator: 15, Solver: 15, Patcher: 15, Critic: 12, Packager: 10 };
+const DEFAULT_HELPER_BUDGET_MIN = 5;    // 断点探测 / 续跑提取 / 收卷员 / 产物检查 / 产物复核
+const DEFAULT_TOTAL_BUDGET_MIN = 120;   // 整条流水线（含 Critic 回炉）
+
+// 解析 config.sh 的 KEY=VALUE 行（只要 VULNLAB_BUDGET_*），不 source、不执行
+function readBudgetConfig() {
+  const home = process.env.VULNLAB_HOME || join(homedir(), 'vuln-lab');
+  const file = process.env.VULNLAB_CONFIG || join(home, 'config.sh');
+  const out = {};
+  try {
+    for (const line of readFileSync(file, 'utf8').split('\n')) {
+      const m = /^\s*(VULNLAB_BUDGET_[A-Z_]+)=(.*)$/.exec(line);
+      if (m) out[m[1]] = m[2].trim().replace(/^["']|["']$/g, '');
+    }
+  } catch { /* 没有 config.sh 或读不了：用默认值 */ }
+  return out;
 }
-const PIPELINE_BUDGET_MS = 60 * 60 * 1000; // 整条流水线墙钟上限（v2 含多轮 docker build + 四象限；重依赖项目单次 build 就要 3-5 分钟）
-const USAGE = '用法: /vuln-lab CVE-YYYY-NNNNN [--v1]　—— v2（默认）：CVE-Factory 格式交付（Dockerfile+tests+solution+writeup）；--v1：旧版 flag 验证流程';
+const num = (v) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : undefined; };
+function loadBudgets(cli = {}) {
+  const cfg = readBudgetConfig();
+  const scale = num(cli.scale ?? process.env.VULNLAB_BUDGET_SCALE ?? cfg.VULNLAB_BUDGET_SCALE) ?? 1;
+  const stages = {};
+  for (const [k, d] of Object.entries(DEFAULT_STAGE_BUDGET_MIN)) {
+    const key = `VULNLAB_BUDGET_${k.toUpperCase()}`;
+    stages[k] = num(cli.budget?.[k] ?? process.env[key] ?? cfg[key]) ?? Math.round(d * scale * 10) / 10;
+  }
+  const helper = num(cli.budget?.helper ?? process.env.VULNLAB_BUDGET_HELPER ?? cfg.VULNLAB_BUDGET_HELPER) ?? Math.round(DEFAULT_HELPER_BUDGET_MIN * scale * 10) / 10;
+  const totalMin = num(cli.budget?.total ?? process.env.VULNLAB_BUDGET_TOTAL ?? cfg.VULNLAB_BUDGET_TOTAL) ?? Math.round(DEFAULT_TOTAL_BUDGET_MIN * scale);
+  return { stages, helper, totalMin, scale };
+}
+// 标签 → 上限。收卷员 / 提取 / 检查是只读小活（helper）；"续跑·重验"要重新 build + 跑测试，按所属阶段算
+function stageBudgetMin(label, B) {
+  const l = label || '';
+  if (/(（收卷）|产物检查|产物复核|（续跑）)/.test(l)) return B.helper;
+  const m = /^(Analyzer|Generator|Builder|Validator|Solver|Patcher|Critic|Packager)/.exec(l);
+  return m ? B.stages[m[1]] : B.helper;
+}
+const fmtBudgets = (B) => `阶段上限 ${Object.entries(B.stages).map(([k, v]) => `${k} ${v}m`).join(' / ')} · 辅助 agent ${B.helper}m · 总 ${B.totalMin}m`;
+const USAGE = '用法: /vuln-lab CVE-YYYY-NNNNN [--v1] [--scale 倍数] [--budget Builder=30,Critic=20] [--redo 次数]　—— v2（默认）：CVE-Factory 格式交付；--v1：旧版 flag 验证流程';
+// 解析命令行：返回 { cve, useV1, cli: { scale, budget, redo } }
+function parseArgs(raw) {
+  const parts = raw.trim().split(/\s+/).filter(Boolean);
+  const out = { cve: (parts[0] || '').toUpperCase(), useV1: parts.includes('--v1'), cli: { budget: {} } };
+  for (let i = 1; i < parts.length; i++) {
+    const a = parts[i];
+    if (a === '--scale') out.cli.scale = parts[++i];
+    else if (a === '--redo') out.cli.redo = parts[++i];
+    else if (a === '--budget') for (const kv of (parts[++i] || '').split(',')) { const [k, v] = kv.split('='); const key = Object.keys(DEFAULT_STAGE_BUDGET_MIN).find((s) => s.toLowerCase() === (k || '').toLowerCase()) || ((k || '').toLowerCase() === 'helper' || (k || '').toLowerCase() === 'total' ? (k || '').toLowerCase() : null); if (key && num(v)) out.cli.budget[key] = v; }
+  }
+  return out;
+}
 
 // 流水线结束后把各阶段子智能体的会话导出成 <pkgDir>/trace/（agent trace）。确定性脚本、无模型调用；失败只记一行，不影响结果。
 async function exportTrace(cve, status) {
@@ -63,7 +111,8 @@ function summarize(result, cve) {
     return [
       `## vuln-lab：${cve} —— ❌ 未通过（阶段：${result.stage}）`, '',
       `- 原因：${result.reason ?? ''}`,
-      result.rejectStage ? `- Critic 要求重做阶段：${result.rejectStage}` : '',
+      result.rejectStage ? `- Critic 驳回（要求重做阶段：${result.rejectStage}）${result.criticRounds ? `，已回炉 ${result.criticRounds - 1} 次` : ''}` : '',
+      result.criticFeedback ? `- Critic 意见：${String(result.criticFeedback).slice(0, 800)}` : '',
       gate.build_ok === false ? `- 构建失败：${(gate.build_tail ?? gate.error ?? '').slice(0, 400)}` : '',
       gate.vuln ? `- 漏洞版四象限：${quadRow(gate.vuln)}` : '',
       gate.fixed ? `- 修复版四象限：${quadRow(gate.fixed)}` : '',
@@ -84,7 +133,7 @@ function summarize(result, cve) {
       `- 项目：${a.repo ?? '?'} @ ${a.vulnVersion ?? '?'} → 修复 ${a.fixVersion ?? '?'} · ${a.cwe ?? '?'} · ${a.envForm ?? '?'} · PoC ${t.pocLevel ?? a.pocLevel ?? '?'}`,
       `- 测试：${t.vulnTests ?? '?'} 个漏洞测试 + ${t.funcTests ?? '?'} 个功能测试`,
       `- 补丁：${p.method ?? '?'}${p.isFallback ? '（fallback：安装修复版本）' : ''}`,
-      `- Critic：${result.critic?.verdict ?? '?'}`,
+      `- Critic：${result.critic?.verdict ?? '?'}${result.criticRounds > 1 ? `（第 ${result.criticRounds} 轮审查通过，之前驳回 ${result.criticRounds - 1} 次）` : ''}`,
       pk.missing?.filter((f) => f !== 'docker-compose.yaml').length ? `- ⚠ 缺失文件：${pk.missing.filter((f) => f !== 'docker-compose.yaml').join(', ')}` : '- 交付包文件齐全（单服务项目不需要 docker-compose.yaml）',
       '', `产物目录：${dir}`, '```', 'task.yaml / Dockerfile [docker-compose.yaml] / solution.sh', 'tests/{test_func.py, test_vuln.py, run-tests.sh} / logs/ / trace/ / verdict.md / writeup.md', '```',
       '', '复现：`cd ' + dir + ' && docker compose up -d --build && docker cp tests/. <container>:/tests/ && docker exec <container> bash -c "cd /tests && bash run-tests.sh"`',
@@ -107,11 +156,12 @@ export function apply(ctx) {
     description: '启动漏洞复现四阶段流水线（情报分析→环境规划→执行复现→对抗验证）',
     input: { hint: 'CVE-YYYY-NNNNN' },
     handler: async (invocation) => {
-      const parts = invocation.rawInput.trim().split(/\s+/);
-      const cve = (parts[0] || '').toUpperCase();
-      const useV1 = parts.includes('--v1');
+      const { cve, useV1, cli } = parseArgs(invocation.rawInput);
       if (!CVE_RE.test(cve)) return { kind: 'error', text: USAGE };
       const pipe = useV1 ? PIPELINES.v1 : PIPELINES.v2;
+      const B = loadBudgets(cli);                       // 本次运行生效的阶段上限（分钟）
+      const PIPELINE_BUDGET_MS = B.totalMin * 60_000;
+      const maxRedo = num(cli.redo) ? Math.floor(num(cli.redo)) : 2;   // Critic 回炉次数上限
       const outDir = useV1 ? `.mantis-state/${cve}` : `~/vuln-lab/deliverables/${cve}`;
       try {
         const jobs = ctx.get('jobs');
@@ -127,7 +177,7 @@ export function apply(ctx) {
               script: pipe.script,
               meta: { ...pipe.meta, name: `vuln-lab-${cve.toLowerCase()}` },
               // v2 产物目录用绝对路径：提示词里的 ~/… 让模型自己展开会算错（真实踩坑：Analyzer 把文档写到了 /Users/fantasy/Desktop/home/研究生相关/vuln-lab/…）
-              args: useV1 ? pipe.args(cve) : { ...pipe.args(cve), pkgDir: join(homedir(), 'vuln-lab', 'deliverables', cve) },
+              args: useV1 ? pipe.args(cve) : { ...pipe.args(cve), pkgDir: join(homedir(), 'vuln-lab', 'deliverables', cve), maxRedo },
               parent: invocation.agent,
             });
             // 墙钟预算：DSH 没有子智能体步数上限，脚本沙箱也没有 timer，只能在 host 侧兜底。
@@ -137,12 +187,12 @@ export function apply(ctx) {
               timedOut = true;
               try { run.cancel(`流水线超过 ${PIPELINE_BUDGET_MS / 60000} 分钟预算，已取消`); } catch { /* already settled */ }
             }, PIPELINE_BUDGET_MS);
-            // 阶段看门狗：订阅本 run 的 agent 起止事件，单个阶段超过自己的上限就取消（见 STAGE_BUDGET_MIN）
+            // 阶段看门狗：订阅本 run 的 agent 起止事件，单个阶段超过自己的上限就取消（上限见 loadBudgets）
             let stageTimedOut = '';
             const stageTimers = new Map();
             const offStart = ctx.on('workflow/agent-start', (info, agent) => {
               if (!run || info?.id !== run.id || !agent) return;
-              const min = stageBudgetMin(agent.label);
+              const min = stageBudgetMin(agent.label, B);
               stageTimers.set(agent.seq, setTimeout(() => {
                 stageTimedOut = `${agent.label} 超过 ${min} 分钟上限`;
                 try { run.cancel(`${agent.label} 阶段超过 ${min} 分钟上限，已取消`); } catch { /* already settled */ }
@@ -181,7 +231,7 @@ export function apply(ctx) {
                 }
                 if (result.stopReason === 'cancelled') {
                   if (stageTimedOut) return { status: 'failed', detail: `【vuln-lab 阶段超时】${stageTimedOut}，已取消。该阶段已落盘的产物保留，再执行一次 /vuln-lab ${cve} 会从断点由下一个角色接手。请只把这句话转述给用户，不要自己做任何操作。${traceNote ? '\n' + traceNote : ''}` };
-                  if (timedOut) return { status: 'failed', detail: `【vuln-lab 流水线超时】超过 ${PIPELINE_BUDGET_MS / 60000} 分钟预算被取消。已完成阶段的产物在 ${outDir}/，再执行一次 /vuln-lab ${cve} 会从断点续跑。请只把这句话转述给用户，不要自己做任何操作。` };
+                  if (timedOut) return { status: 'failed', detail: `【vuln-lab 流水线超时】超过 ${B.totalMin} 分钟总预算被取消（可用 --scale 调大）。已完成阶段的产物在 ${outDir}/，再执行一次 /vuln-lab ${cve} 会从断点续跑。请只把这句话转述给用户，不要自己做任何操作。` };
                   return { status: 'killed' };
                 }
                 // WorkflowResult.error 是 string（不是 Error 对象）；stopReason 只有 completed/cancelled/error 三种
@@ -201,7 +251,7 @@ export function apply(ctx) {
               content: [{ type: 'text', text: [
                 `${cve} 漏洞复现流水线`,
                 '',
-                `流水线已作为后台任务 ${jobId} 启动（v2：CVE-Factory 格式交付，预计 20–40 分钟，硬上限 60 分钟）。`,
+                `流水线已作为后台任务 ${jobId} 启动（v2：CVE-Factory 格式交付，通常 20–40 分钟；总上限 ${B.totalMin} 分钟，Critic 驳回最多回炉 ${maxRedo} 次）。`,
                 '请只回复一句"已启动，等待结果"，不要调用任何工具。结果到达时你会收到通知。',
               ].join('\n') }],
               source: { kind: 'user' },
@@ -214,7 +264,7 @@ export function apply(ctx) {
             `🚀 流水线已启动：**${cve}**`,
             '',
             `- 后台任务 ID：\`${jobId}\`（四阶段：弹药库检查 → 情报分析 → 环境规划 → 执行复现 → 对抗验证）`,
-            '- v2 流水线（CVE-Factory 格式交付）预计 20–40 分钟，硬上限 60 分钟。进度看侧栏「后台任务」；产物在 `~/vuln-lab/deliverables/' + cve + '/`（task.yaml / Dockerfile / tests/ / solution.sh / writeup.md）',
+            `- v2 流水线（CVE-Factory 格式交付）通常 20–40 分钟。${fmtBudgets(B)}；Critic 驳回最多回炉 ${maxRedo} 次（上限可在 config.sh 用 VULNLAB_BUDGET_* 调，或本次用 --scale / --budget）。进度看侧栏「后台任务」；产物在 \`~/vuln-lab/deliverables/${cve}/\`（task.yaml / Dockerfile / tests/ / solution.sh / writeup.md）`,
             '- 完成后结果会自动投递到本会话；中途要停：在后台任务面板里 kill 该任务',
           ].join('\n'),
         };

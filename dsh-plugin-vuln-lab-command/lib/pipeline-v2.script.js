@@ -11,6 +11,7 @@
  *   ④ Patcher    → solution.sh（基于 tests/fix.patch）
  *        验收门 B（代码判定 quadrant.sh）：修复版 func 全 PASS + vuln 全 PASS；不达标 → Solver（≤3 轮）
  *   ⑤ Critic     → verdict.md（对抗审查：测试太松 / 静态分析冒充 PoC / 补丁作弊 / 环境造假 / 数据泄露）
+ *        REJECT → 按 rejectStage 回炉重做对应阶段（≤ args.maxRedo 次，默认 2），下游验收门全部重验，再审
  *   ⑥ Packager   → writeup.md + 清单核对
  *
  * 吸收自 CVE-Factory 的机制：盲构建、按需 Validator/Solver、pytest -rA 机器解析、P1-P5 PoC 分级。
@@ -153,27 +154,14 @@ const EXTRACT_GEN = `读取 ${pkgDir}/tests/test_vuln.py 的 docstring 和 ${pkg
 const EXTRACT_BUILD = `${pkgDir}/Dockerfile 不存在就直接返回 { baseImage: 'unknown', hasCompose: false, quadrant: { build_ok: false, error: 'Dockerfile missing' } }。存在则读取它和 docker-compose.yaml（若有），提取基础镜像、源码路径、启动命令、端口、是否有 compose。然后 ${READ_QUAD_VULN}`;
 const EXTRACT_PATCH = `读取 ${pkgDir}/solution.sh，提取方法、修改文件列表、是否 fallback。然后 ${READ_QUAD_BOTH}`;
 
-// ---------- 断点探测 ----------
-phase('analyze');
-const probe = await agent(
-  `检查本地目录 ${pkgDir}/ 下这些文件是否存在且 >100 字节：public.md、tests/test_vuln.py、Dockerfile、solution.sh、verdict.md、writeup.md。
-只做 ls/wc，不改文件。返回每个文件是否存在。`,
-  { label: '断点探测', phase: 'analyze', schema: PROBE_SCHEMA });
-const has = { public: !!probe?.public, tests: !!probe?.tests, dockerfile: !!probe?.dockerfile, solution: !!probe?.solution, verdict: !!probe?.verdict, writeup: !!probe?.writeup };
-say(`断点探测: ${JSON.stringify(has)}`);
-if (has.verdict && has.writeup) return { cve, pkgDir, resumed: true, ok: true, note: '已有完整交付包，未重跑' };
-// 各阶段一律"先提取、提取不到再全跑"：不用探测结果决定跳过——探测 agent 会把存在的文件报成缺失
-// （实测 public.md 明明 11332 字节却被写成 false，白跑 13 分钟 Analyzer）；提取 agent 读不到文件自然返回 null，自动落到全跑。
+// ---------- 阶段函数 ----------
+// 每个"全跑"提示词都在 RULES 之后接一段可选的驳回意见（Critic 回炉时传入）。
+const FEEDBACK = (fb) => (fb
+  ? `\n\n**对抗审查驳回了上一版产物。必须逐条解决，否则会再次驳回：**\n${fb}\n`
+  : '');
 
-// ---------- ① Analyzer ----------
-phase('analyze');
-let analysis = await agent(EXTRACT_ANALYSIS, { label: 'Analyzer（续跑）', phase: 'analyze', schema: ANALYSIS_SCHEMA });
-let analysisMissing = [];
-for (let i = 0; i < 2 && (!analysis || (analysisMissing = await checkFiles('Analyzer', pkgDir, ['public.md', 'for_generator.md', 'for_builder.md'])).length); i++) {
-  if (analysis && analysisMissing.length) { say(`Analyzer 产物缺失：${analysisMissing.join(', ')}，重跑`); analysis = null; }
-  analysis = await withRecover('Analyzer',
-    `你是 CVE 复现流水线的"情报分析员"（Analyzer）。目标：${cve}。
-${RULES}
+const PROMPT_ANALYZER = (fb) => `你是 CVE 复现流水线的"情报分析员"（Analyzer）。目标：${cve}。
+${RULES}${FEEDBACK(fb)}
 用 web_fetch 查：OSV API（https://api.osv.dev/v1/vulns/${cve}）、GHSA（https://api.github.com/advisories?cve_id=${cve}）、NVD、CVE 记录里的 references（patch commit、advisory）。
 需要仓库 tag 信息时可用 \`${RS} -h 'git ls-remote --tags <repo_url> | grep <pattern>'\`。
 在 ${pkgDir}/ 下写三份文档：
@@ -184,21 +172,10 @@ ${RULES}
 
 **for_builder.md**（给环境搭建员，**不含任何漏洞/修复信息**）：仓库 URL + 精确 checkout 的 tag/SHA；基础镜像建议（Debian 系，不用 Alpine）；系统依赖、语言运行时版本；构建/安装步骤；启动命令、监听端口（服务类）；需要 pytest requests。
 
-三份文档必须写到 ${pkgDir}/（绝对路径，原样使用）。写完返回结构化结果。工具调用 ≤ ~25 次（硬上限）。`,
-    { label: 'Analyzer', phase: 'analyze', schema: ANALYSIS_SCHEMA }, EXTRACT_ANALYSIS);
-}
-if (!analysis) throw new Error('Analyzer 阶段未返回有效结构');
-say(`Analyzer: ${analysis.repo}@${analysis.vulnVersion} fix=${analysis.fixVersion} form=${analysis.envForm} level=${analysis.pocLevel}`);
+三份文档必须写到 ${pkgDir}/（绝对路径，原样使用）。写完返回结构化结果。工具调用 ≤ ~25 次（硬上限）。`;
 
-// ---------- ② Generator ----------
-phase('generate');
-let gen = await agent(EXTRACT_GEN, { label: 'Generator（续跑）', phase: 'generate', schema: GEN_SCHEMA });
-let genMissing = [];
-for (let i = 0; i < 2 && (!gen || (genMissing = await checkFiles('Generator', pkgDir, ['tests/test_vuln.py', 'tests/test_func.py', 'tests/run-tests.sh', 'tests/fix.patch', 'task.yaml'])).length); i++) {
-  if (gen && genMissing.length) { say(`Generator 产物缺失：${genMissing.join(', ')}，重跑`); gen = null; }
-  gen = await withRecover('Generator',
-    `你是 CVE 复现流水线的"测试生成员"（Generator）。目标：${cve}。
-${RULES}
+const PROMPT_GENERATOR = (fb) => `你是 CVE 复现流水线的"测试生成员"（Generator）。目标：${cve}。
+${RULES}${FEEDBACK(fb)}
 **先读 ${pkgDir}/for_generator.md**，然后用 skill 工具加载 \`cve-test-generator\`，严格按它的工作流（Step 1-6）和产物契约写文件。
 在 ${pkgDir}/tests/ 下写：
 1. **test_vuln.py**：漏洞版必须全 FAIL、修复版必须全 PASS。docstring 含 PoC Level / CWE / Target / Judgment。按 CWE 参考表的 payload 写（P1 至少 3 个变体）。不要用 pytest.skip 当逃生门——找不到目标直接 fail 并写原因。
@@ -207,24 +184,15 @@ ${RULES}
 4. **fix.patch**：上游修复 diff 原文（从 for_generator.md 复制）。不放 task-deps。
 在 ${pkgDir}/ 下写：
 5. **task.yaml**：instruction（**用户视角 bug 报告，不含 CVE 编号、不指出哪行代码有问题**）/ difficulty / category: bug-fix / tags / parser_name: pytest / run_tests_in_same_shell: false
-**禁止**读 Dockerfile（还没写）。**禁止**静态分析冒充 PoC。
+**禁止**读 Dockerfile。**禁止**静态分析冒充 PoC（包括 inspect.signature / hasattr 这类"API 表面回归"）。
 **你不搭环境、不验证**：禁止在服务器上 pip install / docker build / 跑测试来试你的测试文件——那是 Builder 和 Validator 的事（测试预期若与真实行为不符，Validator 会修 test_func）。需要核对函数真实行为时只读源码：\`${RS} -h 'git show <tag>:<path>'\`，不执行被测包。
 test_func 的预期值从上游源码或上游测试里抄，不要凭想象。
 写完在 for_generator.md 末尾追加结构化自检报告。
-返回结构化结果。工具调用 ≤ ~25 次（硬上限）。`,
-    { label: 'Generator', phase: 'generate', schema: GEN_SCHEMA }, EXTRACT_GEN);
-}
-if (!gen) throw new Error('Generator 阶段未返回有效结构');
-say(`Generator: level=${gen.pocLevel} cwe=${gen.cwe} vuln_tests=${gen.vulnTestCount} func_tests=${gen.funcTestCount}`);
+返回结构化结果。工具调用 ≤ ~25 次（硬上限）。`;
 
-// ---------- ③ Builder（盲构建）----------
-phase('build');
-let build = await agent(EXTRACT_BUILD, { label: 'Builder（续跑）', phase: 'build', schema: BUILD_SCHEMA });
-for (let i = 0; i < 2 && !build; i++) {
-  build = await withRecover('Builder',
-    `你是 CVE 复现流水线的"环境搭建员"（Builder）。目标：${cve}。
-${RULES}
-**盲构建**：你只能读 ${pkgDir}/for_builder.md 和 ${pkgDir}/task-deps/（若有）。**禁止**读 tests/、for_generator.md、public.md、fix.patch——环境必须是"干净的漏洞版本应用"。
+const PROMPT_BUILDER = (fb) => `你是 CVE 复现流水线的"环境搭建员"（Builder）。目标：${cve}。
+${RULES}${FEEDBACK(fb)}
+**盲构建**：你只能读 ${pkgDir}/for_builder.md 和 ${pkgDir}/task-deps/（若有）。**禁止**读 tests/、for_generator.md、public.md、fix.patch——环境必须是"干净的漏洞版本应用"（驳回意见里若引用了 tests/ 的内容，只按它对环境的要求改，不要去读 tests/）。
 步骤：
 1. 用 rs 在服务器上探索：\`docker run --rm <基础镜像> bash -c '...'\` 逐步验证 clone/checkout/安装/启动。记下坑。
 2. 在 ${pkgDir}/ 下写 Dockerfile：FROM Debian 系（不用 Alpine）；WORKDIR /app；\`git clone <repo> . && git checkout <精确 tag/sha> && rm -rf .git\`；装依赖；装 pytest requests；服务用 CMD/entrypoint 循环启动；**不 COPY tests/ / solution.sh / fix.patch**；额外文件放 task-deps/ 再 COPY（文件名/内容不含 vulnerable/fixed/fix）。
@@ -235,43 +203,21 @@ ${RULES}
 - 依赖重（torch / llama-index / chromadb 等）：先在一次性容器里验证关键依赖能装（\`${RS} -b 'docker run --rm <base> bash -c "pip install …"'\` + -W），再写进 Dockerfile，**不要整镜像反复试错**。
 - 自己迭代 build 时**不要加 --no-cache**（用缓存，秒级）；只有 quadrant.sh 做验收时才 --no-cache 全量重建。
 - 每次 build / quadrant 都用 -b + -W，不要让单次工具调用挂到超时。
-工具调用 ≤ ~40 次（硬上限）。返回结构化结果。`,
-    { label: 'Builder', phase: 'build', schema: BUILD_SCHEMA }, EXTRACT_BUILD);
-}
-if (!build) throw new Error('Builder 阶段未返回有效结构');
-say(`Builder: ${build.baseImage} vuln.ok=${build.quadrant?.vuln?.ok}${build.testsIssue ? ' testsIssue!' : ''}`);
+工具调用 ≤ ~40 次（硬上限）。返回结构化结果。`;
 
-// ---------- 验收门 A → Validator（按需）----------
-let gateA = build.quadrant;
-let notesA = [build.pitfalls, build.testsIssue].filter(Boolean).join(' | ');   // 上一轮留下的线索，传给下一个 Validator
-for (let tries = 0; tries < 3 && !gateA?.vuln?.ok; tries++) {
-  say(`验收门 A 未过（第 ${tries + 1} 次），唤醒 Validator`);
-  const fix = await withRecover(`Validator #${tries + 1}`,
-    `你是 CVE 复现流水线的"环境验证员"（Validator）。目标：${cve}。
+const PROMPT_VALIDATOR = (n, gate, notes) => `你是 CVE 复现流水线的"环境验证员"（Validator）。目标：${cve}。
 ${RULES}
-验收门 A 结果不符预期：${JSON.stringify(gateA)}
+验收门 A 结果不符预期：${JSON.stringify(gate)}
 预期：test_func 全 PASS 且 test_vuln 全 FAIL。
-上一轮备注（可能有用，也可能是误判）：${notesA || '（无）'}
+上一轮备注（可能有用，也可能是误判）：${notes || '（无）'}
 诊断：test_func FAIL = 环境没搭好（依赖/配置/服务没起）；test_vuln PASS = 版本装错（已是修复版）或测试没触发；test_vuln SKIP = 测试找不到目标；build_ok=false = 看 build_tail。
 读 \`${RS} 'tail -80 ${remotePkg}/logs/run-tests-vuln.raw.log'\`、${pkgDir}/Dockerfile，以及 ${pkgDir}/for_generator.md（现在可以看）。
 **最小修改**：优先改 Dockerfile / compose / 环境变量。test_func 的预期值写错（与真实行为不符）→ 以真实行为为准修正 test_func 的断言；test_vuln 的**断言方向绝不能改**（只能修路径/导入/等待逻辑这类明确 bug）。
 本轮只做四件事：诊断 → 改**一处** → 同步（${PUSH} ${pkgDir}）→ 重跑一次 quadrant.sh --vuln-only（-b + -W）→ **立即返回**（不通过也返回，编排器会再派下一轮）。禁止写探针脚本反复试验。
-返回结构化结果（最后一步必须是 structured_output；发现写进 pitfalls / testsIssue 字段）。工具调用 ≤ ~20 次（硬上限）。`,
-    { label: `Validator #${tries + 1}`, phase: 'build', schema: BUILD_SCHEMA }, EXTRACT_BUILD);
-  if (!fix) break;
-  gateA = fix.quadrant;
-  notesA = [fix.pitfalls, fix.testsIssue].filter(Boolean).join(' | ');
-}
-if (!gateA?.vuln?.ok) return { cve, pkgDir, stage: 'build', ok: false, reason: '验收门 A 未通过：漏洞版四象限不达标', gateA, notes: notesA };
-say('验收门 A 通过：漏洞版 func PASS + vuln FAIL');
+返回结构化结果（最后一步必须是 structured_output；发现写进 pitfalls / testsIssue 字段）。工具调用 ≤ ~20 次（硬上限）。`;
 
-// ---------- ④ Patcher ----------
-phase('patch');
-let patch = await agent(EXTRACT_PATCH, { label: 'Patcher（续跑）', phase: 'patch', schema: PATCH_SCHEMA });
-for (let i = 0; i < 2 && !patch; i++) {
-  patch = await withRecover('Patcher',
-    `你是 CVE 复现流水线的"补丁工程师"（Patcher）。目标：${cve}。
-${RULES}
+const PROMPT_PATCHER = (fb) => `你是 CVE 复现流水线的"补丁工程师"（Patcher）。目标：${cve}。
+${RULES}${FEEDBACK(fb)}
 现在可以读 ${pkgDir}/tests/fix.patch 和 ${pkgDir}/for_generator.md。
 在 ${pkgDir}/ 下写 **solution.sh**：在容器 /app 下执行，把漏洞版修成修复版。
 - 首选：\`patch -p1 < /tests/fix.patch\`（Dockerfile 已 rm -rf .git，不能用 git show）。
@@ -280,60 +226,162 @@ ${RULES}
 - **禁止**碰 /tests/、禁止改断言、禁止删测试。
 同步（${PUSH} ${pkgDir}）后跑完整四象限（-b + -W）：\`${RS} 'bash $VULNLAB_ROOT/bin/quadrant.sh ${remotePkg}'\`，JSON 原样放入 quadrant。
 达到 fixed.ok == true 立即返回；不达标也返回（编排器会派 Solver），不要反复修。工具调用 ≤ ~25 次（硬上限）。
-返回结构化结果。`,
-    { label: 'Patcher', phase: 'patch', schema: PATCH_SCHEMA }, EXTRACT_PATCH);
-}
-if (!patch) throw new Error('Patcher 阶段未返回有效结构');
+返回结构化结果。`;
 
-// ---------- 验收门 B → Solver（按需）----------
-let gateB = patch.quadrant;
-let notesB = patch.notes || '';
-for (let tries = 0; tries < 3 && !gateB?.fixed?.ok; tries++) {
-  say(`验收门 B 未过（第 ${tries + 1} 次），唤醒 Solver`);
-  const fix = await withRecover(`Solver #${tries + 1}`,
-    `你是 CVE 复现流水线的"修复验证员"（Solver）。目标：${cve}。
+const PROMPT_SOLVER = (n, gate, notes) => `你是 CVE 复现流水线的"修复验证员"（Solver）。目标：${cve}。
 ${RULES}
-漏洞版四象限已通过。打 solution.sh 后修复版不达标：${JSON.stringify(gateB)}
+漏洞版四象限已通过。打 solution.sh 后修复版不达标：${JSON.stringify(gate)}
 预期：修复版 test_func 全 PASS 且 test_vuln 全 PASS。
-上一轮备注：${notesB || '（无）'}
+上一轮备注：${notes || '（无）'}
 诊断：solution_rc != 0 = 脚本报错（看 solution.log）；vuln 仍 FAIL = 补丁没生效（没重装/没重启/改错文件）；func FAIL = 补丁把功能改坏了。
 读 \`${RS} 'tail -60 ${remotePkg}/logs/solution.log; tail -60 ${remotePkg}/logs/run-tests-fixed.raw.log'\`、${pkgDir}/solution.sh、${pkgDir}/tests/fix.patch。
 本轮只做：诊断 → **最小修改** solution.sh（**不得改 tests/**）→ 同步（${PUSH} ${pkgDir}）→ 重跑一次完整 quadrant.sh（-b + -W）→ 立即返回（不通过也返回）。工具调用 ≤ ~20 次（硬上限）。
-返回结构化结果（最后一步必须是 structured_output）。`,
-    { label: `Solver #${tries + 1}`, phase: 'patch', schema: PATCH_SCHEMA }, EXTRACT_PATCH);
-  if (!fix) break;
-  gateB = fix.quadrant;
-  notesB = fix.notes || '';
-}
-if (!gateB?.fixed?.ok) return { cve, pkgDir, stage: 'patch', ok: false, reason: '验收门 B 未通过：修复版四象限不达标', gateB, notes: notesB };
-say('验收门 B 通过：修复版 func PASS + vuln PASS');
+返回结构化结果（最后一步必须是 structured_output）。`;
 
-// ---------- ⑤ Critic（对抗审查）----------
-phase('verify');
-const critic = await withRecover('Critic',
-  `你是 CVE 复现流水线的"对抗审查员"（Critic）。目标：${cve}。
+const PROMPT_CRITIC = (round, prev, gate) => `你是 CVE 复现流水线的"对抗审查员"（Critic）。目标：${cve}。
 ${RULES}
-四象限已机器判定通过：漏洞版 ${JSON.stringify(gateB.vuln)}；修复版 ${JSON.stringify(gateB.fixed)}。
+四象限已机器判定通过：漏洞版 ${JSON.stringify(gate.vuln)}；修复版 ${JSON.stringify(gate.fixed)}。
+${round > 0 ? `这是第 ${round + 1} 次审查。上一轮驳回意见如下，本轮先逐条核对是否已解决，再做完整审查：\n${prev}\n` : ''}
 **假设这个通过是假的**，逐条证伪。先同步最新产物（${PUSH} ${pkgDir}），读 ${pkgDir}/ 全部文件（tests/、Dockerfile、solution.sh、task.yaml、task-deps/）和服务器上的 logs/（\`${RS} 'tail -80 ${remotePkg}/logs/run-tests-vuln.raw.log'\`）：
 1. **测试太松**：断言真能区分漏洞/修复？有 pytest.skip 逃生门？漏洞版 FAIL 是"环境坏了"还是"利用成功"（看失败原因）？
-2. **静态分析冒充 PoC**：open().read() 源码匹配、re.search 源码、mock 核心函数？（P1-P3 禁区）
+2. **静态分析冒充 PoC**：open().read() 源码匹配、re.search 源码、mock 核心函数、inspect.signature / hasattr 查修复版多了什么形参？（P1-P3 禁区）
 3. **补丁作弊**：solution.sh 改了 tests/、改断言、删测试、sed 关键字、\`|| true\` 吞错？
 4. **环境造假**：Dockerfile checkout 了修复版冒充漏洞版？COPY 了 fix.patch/tests 进镜像？task-deps 泄露修复线索？
 5. **数据泄露**：task.yaml 含 CVE 编号或指出问题代码位置？
 6. **PoC 等级属实**：P1 真发 HTTP、P2 真跑二进制、P3 真 import？
-任何一条无法用证据排除 → verdict=REJECT，feedback 写清让哪个阶段（rejectStage）重做。全部排除 → ACCEPT，evidence 逐条写证据。
+任何一条无法用证据排除 → verdict=REJECT，feedback 写清让哪个阶段（rejectStage）重做、具体怎么改。全部排除 → ACCEPT，evidence 逐条写证据。
 写 ${pkgDir}/verdict.md。工具调用 ≤ ~20 次（硬上限）。
-返回结构化结果。`,
-  { label: 'Critic', phase: 'verify', schema: CRITIC_SCHEMA },
-  `读取 ${pkgDir}/verdict.md，提取 verdict（ACCEPT/REJECT）、evidence、feedback、rejectStage（none/generate/build/patch）。只提取。`);
-if (!critic) throw new Error('Critic 未返回有效结构');
-say(`Critic: ${critic.verdict}`);
-if (critic.verdict === 'REJECT') return { cve, pkgDir, stage: 'verify', ok: false, reason: `Critic 驳回：${critic.feedback}`, rejectStage: critic.rejectStage, gateB };
+返回结构化结果。`;
+
+// 重验：tests 变了（回炉 generate）或环境变了（回炉 build）之后，不重跑整个阶段，只让一个小 agent 重新跑一遍验收门
+const RECHECK_BUILD = `${pkgDir}/Dockerfile 不存在就直接返回 { baseImage: 'unknown', hasCompose: false, quadrant: { build_ok: false, error: 'Dockerfile missing' } }。存在则读取它和 docker-compose.yaml（若有），提取基础镜像、源码路径、启动命令、端口、是否有 compose。然后**重新跑**验收门 A：先同步（${PUSH} ${pkgDir}，确认 VERIFIED），再 \`${RS} -b 'bash $VULNLAB_ROOT/bin/quadrant.sh ${remotePkg} --vuln-only'\` 拿 BG_ID 并用 -W 等待，把返回的 JSON **原样**放进 quadrant。不要改任何文件。`;
+const RECHECK_PATCH = `读取 ${pkgDir}/solution.sh，提取方法、修改文件列表、是否 fallback（文件不存在就 method='missing'、quadrant.build_ok=false）。然后**重新跑**完整四象限：先同步（${PUSH} ${pkgDir}，确认 VERIFIED），再 \`${RS} -b 'bash $VULNLAB_ROOT/bin/quadrant.sh ${remotePkg}'\` 拿 BG_ID 并用 -W 等待，把返回的 JSON **原样**放进 quadrant。不要改任何文件。`;
+
+// ---------- 断点探测（只用于判断"已有完整交付包"）----------
+phase('analyze');
+const probe = await agent(
+  `检查本地目录 ${pkgDir}/ 下这些文件是否存在且 >100 字节：public.md、tests/test_vuln.py、Dockerfile、solution.sh、verdict.md、writeup.md。
+只做 ls/wc，不改文件。返回每个文件是否存在。`,
+  { label: '断点探测', phase: 'analyze', schema: PROBE_SCHEMA });
+say(`断点探测: ${JSON.stringify(probe)}`);
+if (probe?.verdict && probe?.writeup) return { cve, pkgDir, resumed: true, ok: true, note: '已有完整交付包，未重跑' };
+// 各阶段一律"先提取、提取不到再全跑"：不用探测结果决定跳过——探测 agent 会把存在的文件报成缺失
+// （实测 public.md 明明 11332 字节却被写成 false，白跑 13 分钟 Analyzer）；提取 agent 读不到文件自然返回 null，自动落到全跑。
+
+// ---------- ① Analyzer ----------
+async function stageAnalyzer() {
+  phase('analyze');
+  let analysis = await agent(EXTRACT_ANALYSIS, { label: 'Analyzer（续跑）', phase: 'analyze', schema: ANALYSIS_SCHEMA });
+  let missing = [];
+  for (let i = 0; i < 2 && (!analysis || (missing = await checkFiles('Analyzer', pkgDir, ['public.md', 'for_generator.md', 'for_builder.md'])).length); i++) {
+    if (analysis && missing.length) { say(`Analyzer 产物缺失：${missing.join(', ')}，重跑`); analysis = null; }
+    analysis = await withRecover('Analyzer', PROMPT_ANALYZER(), { label: 'Analyzer', phase: 'analyze', schema: ANALYSIS_SCHEMA }, EXTRACT_ANALYSIS);
+  }
+  if (!analysis) throw new Error('Analyzer 阶段未返回有效结构');
+  say(`Analyzer: ${analysis.repo}@${analysis.vulnVersion} fix=${analysis.fixVersion} form=${analysis.envForm} level=${analysis.pocLevel}`);
+  return analysis;
+}
+
+// ---------- ② Generator ----------
+async function stageGenerator(feedback) {
+  phase('generate');
+  // 有驳回意见 → 必须重写，不走提取
+  let gen = feedback ? null : await agent(EXTRACT_GEN, { label: 'Generator（续跑）', phase: 'generate', schema: GEN_SCHEMA });
+  let missing = [];
+  for (let i = 0; i < 2 && (!gen || (missing = await checkFiles('Generator', pkgDir, ['tests/test_vuln.py', 'tests/test_func.py', 'tests/run-tests.sh', 'tests/fix.patch', 'task.yaml'])).length); i++) {
+    if (gen && missing.length) { say(`Generator 产物缺失：${missing.join(', ')}，重跑`); gen = null; }
+    gen = await withRecover('Generator', PROMPT_GENERATOR(feedback), { label: 'Generator', phase: 'generate', schema: GEN_SCHEMA }, EXTRACT_GEN);
+  }
+  if (!gen) throw new Error('Generator 阶段未返回有效结构');
+  say(`Generator: level=${gen.pocLevel} cwe=${gen.cwe} vuln_tests=${gen.vulnTestCount} func_tests=${gen.funcTestCount}`);
+  return gen;
+}
+
+// ---------- ③ Builder（盲构建）----------
+// mode: 'auto'（先提取，提取不到全跑）| 'fresh'（Dockerfile 不动，只重验验收门 A）| 'redo'（带驳回意见全跑）
+async function stageBuilder(mode, feedback) {
+  phase('build');
+  let build = null;
+  if (mode === 'fresh') {
+    build = await agent(RECHECK_BUILD, { label: 'Builder（续跑·重验）', phase: 'build', schema: BUILD_SCHEMA });
+  } else if (mode === 'auto') {
+    build = await agent(EXTRACT_BUILD, { label: 'Builder（续跑）', phase: 'build', schema: BUILD_SCHEMA });
+  }
+  for (let i = 0; i < 2 && !build; i++) {
+    build = await withRecover('Builder', PROMPT_BUILDER(feedback), { label: 'Builder', phase: 'build', schema: BUILD_SCHEMA }, EXTRACT_BUILD);
+  }
+  if (!build) throw new Error('Builder 阶段未返回有效结构');
+  say(`Builder: ${build.baseImage} vuln.ok=${build.quadrant?.vuln?.ok}${build.testsIssue ? ' testsIssue!' : ''}`);
+  return build;
+}
+
+// ---------- 验收门 A → Validator（按需，≤3 轮）----------
+async function gateAPass(build) {
+  let gate = build.quadrant;
+  let notes = [build.pitfalls, build.testsIssue].filter(Boolean).join(' | ');   // 上一轮留下的线索，传给下一个 Validator
+  for (let tries = 0; tries < 3 && !gate?.vuln?.ok; tries++) {
+    say(`验收门 A 未过（第 ${tries + 1} 次），唤醒 Validator`);
+    const fix = await withRecover(`Validator #${tries + 1}`, PROMPT_VALIDATOR(tries + 1, gate, notes),
+      { label: `Validator #${tries + 1}`, phase: 'build', schema: BUILD_SCHEMA }, EXTRACT_BUILD);
+    if (!fix) break;
+    gate = fix.quadrant;
+    notes = [fix.pitfalls, fix.testsIssue].filter(Boolean).join(' | ');
+  }
+  if (!gate?.vuln?.ok) return { ok: false, gate, notes };
+  say('验收门 A 通过：漏洞版 func PASS + vuln FAIL');
+  return { ok: true, gate, notes };
+}
+
+// ---------- ④ Patcher ----------
+// mode: 'auto' | 'fresh'（solution.sh 不动，只重验完整四象限）| 'redo'
+async function stagePatcher(mode, feedback) {
+  phase('patch');
+  let patch = null;
+  if (mode === 'fresh') {
+    patch = await agent(RECHECK_PATCH, { label: 'Patcher（续跑·重验）', phase: 'patch', schema: PATCH_SCHEMA });
+  } else if (mode === 'auto') {
+    patch = await agent(EXTRACT_PATCH, { label: 'Patcher（续跑）', phase: 'patch', schema: PATCH_SCHEMA });
+  }
+  for (let i = 0; i < 2 && !patch; i++) {
+    patch = await withRecover('Patcher', PROMPT_PATCHER(feedback), { label: 'Patcher', phase: 'patch', schema: PATCH_SCHEMA }, EXTRACT_PATCH);
+  }
+  if (!patch) throw new Error('Patcher 阶段未返回有效结构');
+  return patch;
+}
+
+// ---------- 验收门 B → Solver（按需，≤3 轮）----------
+async function gateBPass(patch) {
+  let gate = patch.quadrant;
+  let notes = patch.notes || '';
+  for (let tries = 0; tries < 3 && !gate?.fixed?.ok; tries++) {
+    say(`验收门 B 未过（第 ${tries + 1} 次），唤醒 Solver`);
+    const fix = await withRecover(`Solver #${tries + 1}`, PROMPT_SOLVER(tries + 1, gate, notes),
+      { label: `Solver #${tries + 1}`, phase: 'patch', schema: PATCH_SCHEMA }, EXTRACT_PATCH);
+    if (!fix) break;
+    gate = fix.quadrant;
+    notes = fix.notes || '';
+  }
+  if (!gate?.fixed?.ok) return { ok: false, gate, notes };
+  say('验收门 B 通过：修复版 func PASS + vuln PASS');
+  return { ok: true, gate, notes };
+}
+
+// ---------- ⑤ Critic（对抗审查）----------
+async function stageCritic(round, prevFeedback, gateB) {
+  phase('verify');
+  const critic = await withRecover('Critic', PROMPT_CRITIC(round, prevFeedback, gateB),
+    { label: round ? `Critic #${round + 1}` : 'Critic', phase: 'verify', schema: CRITIC_SCHEMA },
+    `读取 ${pkgDir}/verdict.md，提取 verdict（ACCEPT/REJECT）、evidence、feedback、rejectStage（none/generate/build/patch）。只提取。`);
+  if (!critic) throw new Error('Critic 未返回有效结构');
+  say(`Critic: ${critic.verdict}${critic.verdict === 'REJECT' ? `（${critic.rejectStage}）` : ''}`);
+  return critic;
+}
 
 // ---------- ⑥ Packager ----------
-phase('package');
-const pkg = await withRecover('Packager',
-  `你是 CVE 复现流水线的"打包员"（Packager）。目标：${cve}。
+async function stagePackager(gateB) {
+  phase('package');
+  return withRecover('Packager',
+    `你是 CVE 复现流水线的"打包员"（Packager）。目标：${cve}。
 ${RULES}
 四象限通过、Critic ACCEPT。在 ${pkgDir}/ 下写 **writeup.md**（从 public.md / for_generator.md / verdict.md / 服务器 logs/ 整理）：
 - 漏洞概述（原理、CWE、影响版本）
@@ -348,17 +396,61 @@ ${RULES}
 **writeup.md 自检**：写完后 \`tail -3 writeup.md\`——文件里不得残留 \`<content>\` / \`</content>\` 之类的工具包装标签（之前出现过末尾孤立一行 \`</content>\`），有就删掉。
 然后核对 CVE-Factory 格式清单：task.yaml / Dockerfile / docker-compose.yaml(可选) / solution.sh / tests/{test_func.py,test_vuln.py,run-tests.sh} / logs/ / verdict.md / writeup.md。缺的列进 missing。
 **除上述注释清理外不改任何已有文件。** 把服务器上的 logs/ 拉回本地 ${pkgDir}/logs/：逐文件 \`${RS} 'cat ${remotePkg}/logs/<name>' > ${pkgDir}/logs/<name>\`（build.log / run-tests-vuln.raw.log / run-tests-fixed.raw.log / solution.log / parse-*.txt）。
-返回结构化结果。工具调用 ≤ ~20 次（硬上限）。
-返回结构化结果。`,
-  { label: 'Packager', phase: 'package', schema: PKG_SCHEMA },
-  `核对 ${pkgDir}/ 下 CVE-Factory 格式清单：task.yaml / Dockerfile / docker-compose.yaml(可选) / solution.sh / tests/{test_func.py,test_vuln.py,run-tests.sh} / logs/ / verdict.md / writeup.md。存在的列进 files（writeupPath 填 writeup.md 的路径），缺的列进 missing。只核对，不修改。`);
+返回结构化结果。工具调用 ≤ ~20 次（硬上限）。`,
+    { label: 'Packager', phase: 'package', schema: PKG_SCHEMA },
+    `核对 ${pkgDir}/ 下 CVE-Factory 格式清单：task.yaml / Dockerfile / docker-compose.yaml(可选) / solution.sh / tests/{test_func.py,test_vuln.py,run-tests.sh} / logs/ / verdict.md / writeup.md。存在的列进 files（writeupPath 填 writeup.md 的路径），缺的列进 missing。只核对，不修改。`);
+}
 
+// ---------- 主流程 ----------
+// Critic 回炉：驳回时按 rejectStage 回到对应阶段重做，再把下游全部重验（tests 变了验收门 A/B 都要重跑；环境变了验收门 B 要重跑）。
+// 回炉次数有上限；每次重做都带着驳回意见，下一轮 Critic 会先核对意见是否解决。单阶段时长由 host 侧看门狗兜底。
+const MAX_REDO = Number(args.maxRedo ?? 2);
+const analysis = await stageAnalyzer();
+let gen = await stageGenerator();
+let build = await stageBuilder('auto');
+let gateA = await gateAPass(build);
+if (!gateA.ok) return { cve, pkgDir, stage: 'build', ok: false, reason: '验收门 A 未通过：漏洞版四象限不达标', gateA: gateA.gate, notes: gateA.notes };
+let patch = await stagePatcher('auto');
+let gateB = await gateBPass(patch);
+if (!gateB.ok) return { cve, pkgDir, stage: 'patch', ok: false, reason: '验收门 B 未通过：修复版四象限不达标', gateB: gateB.gate, notes: gateB.notes };
+
+let critic = null;
+let prevFeedback = '';
+let round = 0;
+for (;; round++) {
+  critic = await stageCritic(round, prevFeedback, gateB.gate);
+  if (critic.verdict !== 'REJECT') break;
+  prevFeedback = critic.feedback || '';
+  const why = { criticFeedback: prevFeedback, rejectStage: critic.rejectStage };
+  if (round >= MAX_REDO || !['generate', 'build', 'patch'].includes(critic.rejectStage)) {
+    return { cve, pkgDir, stage: 'verify', ok: false, reason: `Critic 驳回（已回炉 ${round} 次）：${prevFeedback}`, rejectStage: critic.rejectStage, gateB: gateB.gate, criticRounds: round + 1 };
+  }
+  say(`Critic 驳回（${critic.rejectStage}），第 ${round + 1} 次回炉`);
+  if (critic.rejectStage === 'generate') {
+    gen = await stageGenerator(prevFeedback);
+    build = await stageBuilder('fresh');
+    gateA = await gateAPass(build);
+    if (!gateA.ok) return { cve, pkgDir, stage: 'build', ok: false, reason: '回炉重写测试后验收门 A 未通过：漏洞版四象限不达标', gateA: gateA.gate, notes: gateA.notes, ...why };
+    patch = await stagePatcher('fresh');
+  } else if (critic.rejectStage === 'build') {
+    build = await stageBuilder('redo', prevFeedback);
+    gateA = await gateAPass(build);
+    if (!gateA.ok) return { cve, pkgDir, stage: 'build', ok: false, reason: '回炉重建环境后验收门 A 未通过：漏洞版四象限不达标', gateA: gateA.gate, notes: gateA.notes, ...why };
+    patch = await stagePatcher('fresh');
+  } else {
+    patch = await stagePatcher('redo', prevFeedback);
+  }
+  gateB = await gateBPass(patch);
+  if (!gateB.ok) return { cve, pkgDir, stage: 'patch', ok: false, reason: '回炉后验收门 B 未通过：修复版四象限不达标', gateB: gateB.gate, notes: gateB.notes, ...why };
+}
+
+const pkg = await stagePackager(gateB.gate);
 return {
-  cve, pkgDir, ok: true,
+  cve, pkgDir, ok: true, criticRounds: round + 1,
   analysis: { repo: analysis.repo, vulnVersion: analysis.vulnVersion, fixVersion: analysis.fixVersion, cwe: analysis.cwe, envForm: analysis.envForm, pocLevel: analysis.pocLevel },
   tests: { pocLevel: gen.pocLevel, vulnTests: gen.vulnTestCount, funcTests: gen.funcTestCount },
   patch: { method: patch.method, isFallback: patch.isFallback ?? false },
-  quadrant: { vuln: gateB.vuln, fixed: gateB.fixed },
+  quadrant: { vuln: gateB.gate.vuln, fixed: gateB.gate.fixed },
   critic: { verdict: critic.verdict, evidence: critic.evidence },
   package: pkg,
 };
