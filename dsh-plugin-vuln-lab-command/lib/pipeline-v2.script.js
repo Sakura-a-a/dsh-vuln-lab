@@ -138,7 +138,10 @@ async function checkFiles(label, dir, names) {
   const verify = `有人报告 ${dir}/ 下缺少这些文件：${r.missing.join('、')}。请用 ls -la 和 wc -c 逐个核对，只报告真正不存在或 <300 字节的文件。只核对，不改任何文件。`;
   let again = await agent(verify, { label: `${label}·产物复核`, phase: 'analyze', schema: FILES_SCHEMA });
   if (!again) again = await agent(verify, { label: `${label}·产物复核`, phase: 'analyze', schema: FILES_SCHEMA });   // 复核员没交卷，再问一次
-  return again ? (again.missing?.length ? again.missing : []) : r.missing;   // 两次都拿不到复核结果 → 按首检处理
+  // 复核两次都没结果 → **不**重跑：检查员误报是实测发生过的，而重跑一个阶段要十几分钟还可能跑偏；
+  // 真缺文件时下游自有兜底（Dockerfile 缺 → Builder 全跑；tests 坏 → 验收门不过 → Validator）
+  if (!again) { say(`${label}: 产物复核两次无结果，按"不缺"处理`); return []; }
+  return again.missing?.length ? again.missing : [];
 }
 async function withRecover(label, prompt, opts, recoverPrompt) {
   const r = await agent(prompt, opts);
@@ -151,8 +154,10 @@ async function withRecover(label, prompt, opts, recoverPrompt) {
 // 各阶段收卷员的提取提示词（必须在首次使用之前定义，续跑分支会先用）
 const EXTRACT_ANALYSIS = `读取 ${pkgDir}/public.md 和 ${pkgDir}/for_generator.md，提取结构化字段返回。只提取，不重新分析。`;
 const EXTRACT_GEN = `读取 ${pkgDir}/tests/test_vuln.py 的 docstring 和 ${pkgDir}/tests/test_func.py，提取：PoC Level、CWE、vuln/func 测试方法数、判定依据（selfCheckPassed 按文件是否存在且语法正确判断）。只提取。`;
-const EXTRACT_BUILD = `${pkgDir}/Dockerfile 不存在就直接返回 { baseImage: 'unknown', hasCompose: false, quadrant: { build_ok: false, error: 'Dockerfile missing' } }。存在则读取它和 docker-compose.yaml（若有），提取基础镜像、源码路径、启动命令、端口、是否有 compose。然后 ${READ_QUAD_VULN}`;
-const EXTRACT_PATCH = `读取 ${pkgDir}/solution.sh，提取方法、修改文件列表、是否 fallback。然后 ${READ_QUAD_BOTH}`;
+const EXTRACT_BUILD = `${pkgDir}/Dockerfile 不存在就直接返回 { baseImage: 'unknown', hasCompose: false, quadrant: { build_ok: false, error: 'Dockerfile missing' } }。存在则读取它和 docker-compose.yaml（若有），提取基础镜像、源码路径、启动命令、端口、是否有 compose。然后 ${READ_QUAD_VULN}
+新鲜度：\`${RS} 'echo $(( $(date +%s) - $(stat -c %Y ${remotePkg}/logs/parse-vuln.txt) ))'\` 是 parse 文件的年龄（秒）；超过 1500 秒说明不是刚跑出来的，quadrant 改为 { build_ok: false, error: 'stale' }。`;
+const EXTRACT_PATCH = `读取 ${pkgDir}/solution.sh，提取方法、修改文件列表、是否 fallback。然后 ${READ_QUAD_BOTH}
+新鲜度：parse-fixed.txt 距今超过 1500 秒说明不是刚跑出来的，quadrant 改为 { build_ok: false, ok: false, error: 'stale' }。`;
 
 // ---------- 阶段函数 ----------
 // 每个"全跑"提示词都在 RULES 之后接一段可选的驳回意见（Critic 回炉时传入）。
@@ -254,8 +259,8 @@ ${round > 0 ? `这是第 ${round + 1} 次审查。上一轮驳回意见如下，
 返回结构化结果。`;
 
 // 重验：tests 变了（回炉 generate）或环境变了（回炉 build）之后，不重跑整个阶段，只让一个小 agent 重新跑一遍验收门
-const RECHECK_BUILD = `${pkgDir}/Dockerfile 不存在就直接返回 { baseImage: 'unknown', hasCompose: false, quadrant: { build_ok: false, error: 'Dockerfile missing' } }。存在则读取它和 docker-compose.yaml（若有），提取基础镜像、源码路径、启动命令、端口、是否有 compose。然后**重新跑**验收门 A：先同步（${PUSH} ${pkgDir}，确认 VERIFIED），再 \`${RS} -b 'bash $VULNLAB_ROOT/bin/quadrant.sh ${remotePkg} --vuln-only'\` 拿 BG_ID 并用 -W 等待，把返回的 JSON **原样**放进 quadrant。不要改任何文件。`;
-const RECHECK_PATCH = `读取 ${pkgDir}/solution.sh，提取方法、修改文件列表、是否 fallback（文件不存在就 method='missing'、quadrant.build_ok=false）。然后**重新跑**完整四象限：先同步（${PUSH} ${pkgDir}，确认 VERIFIED），再 \`${RS} -b 'bash $VULNLAB_ROOT/bin/quadrant.sh ${remotePkg}'\` 拿 BG_ID 并用 -W 等待，把返回的 JSON **原样**放进 quadrant。不要改任何文件。`;
+const RECHECK_BUILD = `${pkgDir}/Dockerfile 不存在就直接返回 { baseImage: 'unknown', hasCompose: false, quadrant: { build_ok: false, error: 'Dockerfile missing' } }。存在则**重新跑**验收门 A：先同步（${PUSH} ${pkgDir}，确认 VERIFIED），再 \`${RS} -b 'bash $VULNLAB_ROOT/bin/quadrant.sh ${remotePkg} --vuln-only'\` 拿 BG_ID 并用 -W 等待（可能要几分钟），把返回的 JSON **原样**放进 quadrant；然后读 Dockerfile 和 docker-compose.yaml（若有），提取基础镜像、源码路径、启动命令、端口、是否有 compose。不要改任何文件。`;
+const RECHECK_PATCH = `${pkgDir}/solution.sh 不存在就直接返回 { method: 'missing', filesModified: [], quadrant: { build_ok: false, vuln: { func_pass: 0, func_fail: 0, vuln_pass: 0, vuln_fail: 0, ok: false }, fixed: { func_pass: 0, func_fail: 0, vuln_pass: 0, vuln_fail: 0, ok: false }, ok: false } }。存在则**重新跑**完整四象限：先同步（${PUSH} ${pkgDir}，确认 VERIFIED），再 \`${RS} -b 'bash $VULNLAB_ROOT/bin/quadrant.sh ${remotePkg}'\` 拿 BG_ID 并用 -W 等待（可能要几分钟），把返回的 JSON **原样**放进 quadrant；然后读 solution.sh 提取方法、修改文件列表、是否 fallback。不要改任何文件。`;
 
 // ---------- 断点探测（只用于判断"已有完整交付包"）----------
 phase('analyze');
@@ -272,11 +277,14 @@ if (probe?.verdict && probe?.writeup) return { cve, pkgDir, resumed: true, ok: t
 async function stageAnalyzer() {
   phase('analyze');
   let analysis = await agent(EXTRACT_ANALYSIS, { label: 'Analyzer（续跑）', phase: 'analyze', schema: ANALYSIS_SCHEMA });
-  let missing = [];
-  for (let i = 0; i < 2 && (!analysis || (missing = await checkFiles('Analyzer', pkgDir, ['public.md', 'for_generator.md', 'for_builder.md'])).length); i++) {
-    if (analysis && missing.length) { say(`Analyzer 产物缺失：${missing.join(', ')}，重跑`); analysis = null; }
+  if (analysis) return done(analysis);          // 提取成功 = 三份文档都在，不再做产物检查（检查员误报过）
+  for (let i = 0; i < 2; i++) {
     analysis = await withRecover('Analyzer', PROMPT_ANALYZER(), { label: 'Analyzer', phase: 'analyze', schema: ANALYSIS_SCHEMA }, EXTRACT_ANALYSIS);
+    const missing = analysis ? await checkFiles('Analyzer', pkgDir, ['public.md', 'for_generator.md', 'for_builder.md']) : [];
+    if (analysis && !missing.length) break;
+    if (analysis) say(`Analyzer 产物缺失：${missing.join(', ')}，重跑`);
   }
+  function done(a) { say(`Analyzer: ${a.repo}@${a.vulnVersion} fix=${a.fixVersion} form=${a.envForm} level=${a.pocLevel}`); return a; }
   if (!analysis) throw new Error('Analyzer 阶段未返回有效结构');
   say(`Analyzer: ${analysis.repo}@${analysis.vulnVersion} fix=${analysis.fixVersion} form=${analysis.envForm} level=${analysis.pocLevel}`);
   return analysis;
@@ -286,26 +294,32 @@ async function stageAnalyzer() {
 async function stageGenerator(feedback) {
   phase('generate');
   // 有驳回意见 → 必须重写，不走提取
-  let gen = feedback ? null : await agent(EXTRACT_GEN, { label: 'Generator（续跑）', phase: 'generate', schema: GEN_SCHEMA });
-  let missing = [];
-  for (let i = 0; i < 2 && (!gen || (missing = await checkFiles('Generator', pkgDir, ['tests/test_vuln.py', 'tests/test_func.py', 'tests/run-tests.sh', 'tests/fix.patch', 'task.yaml'])).length); i++) {
-    if (gen && missing.length) { say(`Generator 产物缺失：${missing.join(', ')}，重跑`); gen = null; }
-    gen = await withRecover('Generator', PROMPT_GENERATOR(feedback), { label: 'Generator', phase: 'generate', schema: GEN_SCHEMA }, EXTRACT_GEN);
+  if (!feedback) {
+    const g = await agent(EXTRACT_GEN, { label: 'Generator（续跑）', phase: 'generate', schema: GEN_SCHEMA });
+    if (g) return done(g);                     // 提取成功 = 测试文件都在，不再做产物检查
   }
+  let gen = null;
+  for (let i = 0; i < 2; i++) {
+    gen = await withRecover('Generator', PROMPT_GENERATOR(feedback), { label: 'Generator', phase: 'generate', schema: GEN_SCHEMA }, EXTRACT_GEN);
+    const missing = gen ? await checkFiles('Generator', pkgDir, ['tests/test_vuln.py', 'tests/test_func.py', 'tests/run-tests.sh', 'tests/fix.patch', 'task.yaml']) : [];
+    if (gen && !missing.length) break;
+    if (gen) say(`Generator 产物缺失：${missing.join(', ')}，重跑`);
+  }
+  function done(g) { say(`Generator: level=${g.pocLevel} cwe=${g.cwe} vuln_tests=${g.vulnTestCount} func_tests=${g.funcTestCount}`); return g; }
   if (!gen) throw new Error('Generator 阶段未返回有效结构');
   say(`Generator: level=${gen.pocLevel} cwe=${gen.cwe} vuln_tests=${gen.vulnTestCount} func_tests=${gen.funcTestCount}`);
   return gen;
 }
 
 // ---------- ③ Builder（盲构建）----------
-// mode: 'auto'（先提取，提取不到全跑）| 'fresh'（Dockerfile 不动，只重验验收门 A）| 'redo'（带驳回意见全跑）
+// mode: 'auto'（Dockerfile 不动，重验验收门 A；Dockerfile 不存在则全跑）| 'redo'（带驳回意见全跑）
+// 续跑一律重验而不是读服务器上的旧 parse 文件：tests 可能已被重写，旧数字是旧测试跑出来的
 async function stageBuilder(mode, feedback) {
   phase('build');
   let build = null;
-  if (mode === 'fresh') {
-    build = await agent(RECHECK_BUILD, { label: 'Builder（续跑·重验）', phase: 'build', schema: BUILD_SCHEMA });
-  } else if (mode === 'auto') {
-    build = await agent(EXTRACT_BUILD, { label: 'Builder（续跑）', phase: 'build', schema: BUILD_SCHEMA });
+  if (mode === 'auto') {
+    build = await withRecover('Builder（续跑·重验）', RECHECK_BUILD, { label: 'Builder（续跑·重验）', phase: 'build', schema: BUILD_SCHEMA }, EXTRACT_BUILD);
+    if (build?.quadrant?.error === 'Dockerfile missing') build = null;
   }
   for (let i = 0; i < 2 && !build; i++) {
     build = await withRecover('Builder', PROMPT_BUILDER(feedback), { label: 'Builder', phase: 'build', schema: BUILD_SCHEMA }, EXTRACT_BUILD);
@@ -333,14 +347,13 @@ async function gateAPass(build) {
 }
 
 // ---------- ④ Patcher ----------
-// mode: 'auto' | 'fresh'（solution.sh 不动，只重验完整四象限）| 'redo'
+// mode: 'auto'（solution.sh 不动，重验完整四象限；solution.sh 不存在则全跑）| 'redo'
 async function stagePatcher(mode, feedback) {
   phase('patch');
   let patch = null;
-  if (mode === 'fresh') {
-    patch = await agent(RECHECK_PATCH, { label: 'Patcher（续跑·重验）', phase: 'patch', schema: PATCH_SCHEMA });
-  } else if (mode === 'auto') {
-    patch = await agent(EXTRACT_PATCH, { label: 'Patcher（续跑）', phase: 'patch', schema: PATCH_SCHEMA });
+  if (mode === 'auto') {
+    patch = await withRecover('Patcher（续跑·重验）', RECHECK_PATCH, { label: 'Patcher（续跑·重验）', phase: 'patch', schema: PATCH_SCHEMA }, EXTRACT_PATCH);
+    if (patch?.method === 'missing') patch = null;
   }
   for (let i = 0; i < 2 && !patch; i++) {
     patch = await withRecover('Patcher', PROMPT_PATCHER(feedback), { label: 'Patcher', phase: 'patch', schema: PATCH_SCHEMA }, EXTRACT_PATCH);
@@ -428,15 +441,15 @@ for (;; round++) {
   say(`Critic 驳回（${critic.rejectStage}），第 ${round + 1} 次回炉`);
   if (critic.rejectStage === 'generate') {
     gen = await stageGenerator(prevFeedback);
-    build = await stageBuilder('fresh');
+    build = await stageBuilder('auto');
     gateA = await gateAPass(build);
     if (!gateA.ok) return { cve, pkgDir, stage: 'build', ok: false, reason: '回炉重写测试后验收门 A 未通过：漏洞版四象限不达标', gateA: gateA.gate, notes: gateA.notes, ...why };
-    patch = await stagePatcher('fresh');
+    patch = await stagePatcher('auto');
   } else if (critic.rejectStage === 'build') {
     build = await stageBuilder('redo', prevFeedback);
     gateA = await gateAPass(build);
     if (!gateA.ok) return { cve, pkgDir, stage: 'build', ok: false, reason: '回炉重建环境后验收门 A 未通过：漏洞版四象限不达标', gateA: gateA.gate, notes: gateA.notes, ...why };
-    patch = await stagePatcher('fresh');
+    patch = await stagePatcher('auto');
   } else {
     patch = await stagePatcher('redo', prevFeedback);
   }
